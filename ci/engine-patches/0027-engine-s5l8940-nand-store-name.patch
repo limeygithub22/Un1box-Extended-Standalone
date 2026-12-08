@@ -1,0 +1,13 @@
+diff --git a/hw/arm/s5l8940_iop.c b/hw/arm/s5l8940_iop.c
+index 4689586..8e02b45 100644
+--- a/hw/arm/s5l8940_iop.c
++++ b/hw/arm/s5l8940_iop.c
+@@ -151,7 +151,7 @@ struct S5L8940IOPState {
+  */
+ enum { STORE_PAGES, STORE_BOOT };
+ static const unsigned store_rec[2] = { PPN_PAGE_BYTES + PPN_META_BYTES, PPN_BOOT_BYTES };
+-static const char *const store_name[2] = { "ce0.pages", "ce0.boot" };
++static const char *const store_name[2] = { "bus0-ce0.pages", "bus0-ce0.boot" };
+ 
+ /* IOP_TRACE=1: log the IOP's commands, the multi-page I/O only when a page fails; 2: all of it. */
+ static int iop_trace(void)
