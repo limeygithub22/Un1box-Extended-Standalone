@@ -1,1 +1,97 @@
-PLACEHOLDER
+--- /tmp/base/hw/arm/ipod_touch_aes.c	2026-11-29 22:23:33.000000000 +0000
++++ engine/hw/arm/ipod_touch_aes.c	2026-12-01 09:56:39.777738359 +0000
+@@ -72,7 +72,37 @@
+         0xb3, 0x63, 0x3a, 0xfb, 0xe0, 0x2e, 0x0e, 0x9b,
+         0xa4, 0xd7, 0x36, 0x6c, 0x47, 0xab, 0xe5, 0xa8,
+         0x2d, 0x91, 0x6d, 0xab, 0xb6, 0xdf, 0xd4, 0x59,
+-        0x4d, 0xbe, 0x36, 0x35, 0xb4, 0xc7, 0x16, 0x62,
++                0x4d, 0xbe, 0x36, 0x35, 0xb4, 0xc7, 0x16, 0x62,
++      } },
++
++    /* ---- iPhone OS 2.2.1 (5H11) ---- */
++    { "5H11 iBoot",
++      { /* KBAG ciphertext */
++        0x7f, 0x02, 0x31, 0xa5, 0x48, 0x78, 0x43, 0xe2,
++        0xc1, 0xdc, 0x19, 0x40, 0x4a, 0xcc, 0x03, 0x92,
++        0x9d, 0x8b, 0x9f, 0xae, 0xe9, 0x39, 0x89, 0x7f,
++        0x58, 0xe9, 0x06, 0x57, 0xa9, 0xdb, 0xca, 0x14,
++      },
++      { /* IV || key */
++        0xfe, 0xd0, 0x2c, 0x39, 0xa8, 0x23, 0xe5, 0x2a,
++        0x11, 0x5e, 0x29, 0x66, 0x9d, 0x51, 0xeb, 0x8f,
++        0xe4, 0x71, 0x96, 0xd2, 0x05, 0x0e, 0x91, 0x3e,
++        0x6e, 0xee, 0x6f, 0xbc, 0x00, 0xd4, 0x7a, 0x62,
++      } },
++
++    /* ---- iPhone OS 3.1.3 (7E18) ---- */
++    { "7E18 iBoot",
++      { /* KBAG ciphertext */
++        0x73, 0xa9, 0x38, 0x12, 0x1a, 0x6c, 0xe1, 0x84,
++        0xcb, 0x5d, 0xd0, 0x42, 0xc4, 0x68, 0xc7, 0xee,
++        0xd8, 0x33, 0x8d, 0x6c, 0xc3, 0xd6, 0x2f, 0x08,
++        0x74, 0x8c, 0xda, 0xad, 0x3c, 0x8d, 0x74, 0xd8,
++      },
++      { /* IV || key */
++        0xbc, 0x3a, 0x7e, 0xcb, 0xad, 0x75, 0x28, 0x5a,
++        0x0b, 0x9e, 0xa9, 0x6e, 0x26, 0x8a, 0xc0, 0xc2,
++        0xfc, 0xce, 0x50, 0x2a, 0xbc, 0xfa, 0xc7, 0x8a,
++        0xad, 0x6e, 0x84, 0x2f, 0x64, 0xf7, 0x98, 0x64,
++      } },
+-      } },
+     { "5F138 applelogo",
+       { /* KBAG ciphertext */
+@@ -513,6 +528,25 @@
+     bool segmented = s->unkreg1 & (AES_ST_NEED_IN | AES_ST_NEED_OUT);
+     uint32_t in_addr = s->outaddr, in_len = segmented ? s->auxsize : s->insize;
+     uint32_t out_addr = s->inaddr, out_len = segmented ? s->outsize : s->insize;
++    uint32_t out_start = out_addr;
++    if (it_aes_debug() && s->insize == 128) {
++        uint8_t in[16];
++        char hex[33];
++        cpu_physical_memory_read(in_addr, in, sizeof(in));
++        for (unsigned i = 0; i < 16; i++) {
++            snprintf(hex + i * 2, 3, "%02x", in[i]);
++        }
++        TRACE_PRINTF(trace_ipod_touch_aes_log, "ipodtouch.aes: 128-byte input at 0x%08x: %s key=%02x%02x%02x%02x"
++                "%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x\n", in_addr, hex,
++                ((const uint8_t *)s->custkey)[16], ((const uint8_t *)s->custkey)[17],
++                ((const uint8_t *)s->custkey)[18], ((const uint8_t *)s->custkey)[19],
++                ((const uint8_t *)s->custkey)[20], ((const uint8_t *)s->custkey)[21],
++                ((const uint8_t *)s->custkey)[22], ((const uint8_t *)s->custkey)[23],
++                ((const uint8_t *)s->custkey)[24], ((const uint8_t *)s->custkey)[25],
++                ((const uint8_t *)s->custkey)[26], ((const uint8_t *)s->custkey)[27],
++                ((const uint8_t *)s->custkey)[28], ((const uint8_t *)s->custkey)[29],
++                ((const uint8_t *)s->custkey)[30], ((const uint8_t *)s->custkey)[31]);
++    }
+ 
+     if (go == 1 || !s->streaming) {
+         aes_custom_load(s);
+@@ -590,8 +624,26 @@
+         memset(s->ivec, 0, sizeof(s->ivec));
+     }
+     if (it_aes_debug()) {
+-        TRACE_PRINTF(trace_ipod_touch_aes_log, "ipodtouch.aes: custom %s go=%u status=0x%x left=%u\n",
+-                enc ? "enc" : "dec", go, s->status, s->remaining);
++        TRACE_PRINTF(trace_ipod_touch_aes_log, "ipodtouch.aes: custom %s go=%u type=%d in=0x%08x/%u out=0x%08x status=0x%x left=%u\n",
++                enc ? "enc" : "dec", go, s->keytype, s->outaddr, s->insize, s->inaddr,
++                s->status, s->remaining);
++        if (s->insize == 128) {
++            uint8_t first[16], last[16];
++            const uint8_t *iv = (const uint8_t *)s->ivec;
++            char hex[2][33];
++            cpu_physical_memory_read(out_start, first, sizeof(first));
++            cpu_physical_memory_read(out_start + 112, last, sizeof(last));
++            for (unsigned i = 0; i < 16; i++) {
++                snprintf(hex[0] + i * 2, 3, "%02x", first[i]);
++                snprintf(hex[1] + i * 2, 3, "%02x", last[i]);
++            }
++            TRACE_PRINTF(trace_ipod_touch_aes_log, "ipodtouch.aes: 128-byte result at 0x%08x: %s : %s\n",
++                    out_start, hex[0], hex[1]);
++            TRACE_PRINTF(trace_ipod_touch_aes_log, "ipodtouch.aes: op=0x%08x keylen=%u iv=%02x%02x%02x%02x"
++                    "%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x\n", s->operation,
++                    ((s->operation >> 4) & 3), iv[0], iv[1], iv[2], iv[3], iv[4], iv[5], iv[6], iv[7],
++                    iv[8], iv[9], iv[10], iv[11], iv[12], iv[13], iv[14], iv[15]);
++        }
+     }
+     aes_update_irq(s);
+ }
