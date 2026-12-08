@@ -1,0 +1,22 @@
+--- /tmp/base/hw/arm/ipod_touch_sysic.c	2026-11-29 22:23:33.000000000 +0000
++++ engine/hw/arm/ipod_touch_sysic.c	2026-12-01 08:24:01.792650243 +0000
+@@ -105,6 +105,11 @@
+              * image's own floor (it_iboot_find_epoch, set by the machine after
+              * staging). Configuration-gated: a normal 2.1.1 boot is untouched.
+              */
++            if (s->board_id) {
++                /* Bits 23:16 are the board id fuses: the N82's LLB reads them
++                 * and compares them with its own BORD tag (0x22005b86). */
++                s->power_id = (s->power_id & ~0x00FF0000u) | ((s->board_id & 0xFF) << 16);
++            }
+             if (s->direct_boot) {
+                 return (s->power_id & 0x00FFFFFFu) | (s->epoch << 24);
+             }
+@@ -352,6 +357,7 @@
+     DEFINE_PROP_BOOL("direct-boot", IPodTouchSYSICState, direct_boot, false),
+     DEFINE_PROP_UINT32("epoch", IPodTouchSYSICState, epoch, 4),
+     DEFINE_PROP_BOOL("s5l8900", IPodTouchSYSICState, s5l8900, false),
++    DEFINE_PROP_UINT32("board-id", IPodTouchSYSICState, board_id, 0),
+ };
+ 
+ static void ipod_touch_sysic_class_init(ObjectClass *klass, const void *data)
