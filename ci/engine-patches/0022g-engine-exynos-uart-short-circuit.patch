@@ -53,3 +53,5 @@
      DEFINE_PROP_UINT32("tx-char-ns", Exynos4210UartState, tx_char_ns, 0),
      DEFINE_PROP_BOOL("cts", Exynos4210UartState, cts, false),
      DEFINE_PROP_CHR("chardev", Exynos4210UartState, chr),
+
+

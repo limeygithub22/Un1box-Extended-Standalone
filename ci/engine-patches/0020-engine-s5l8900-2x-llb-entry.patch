@@ -56,7 +56,7 @@ index 74ebd9e..b8a62e7 100644
      object_class_property_set_description(klass, "iboot", "decrypted iBoot-204 (entered at 0x18000000)");
 +    object_class_property_add_str(klass, "llb", n45_get_llb_path, n45_set_llb_path);
 +    object_class_property_set_description(klass, "llb",
-+        "2.x-4.x: a decrypted LLB, entered at 0x22000000 instead of iBoot-204; the LLB loads iBoot from the NOR "
++        "2.x-4.x: a decrypted LLB, entered at 0x22000000 instead of iBoot-204; it loads iBoot from the NOR "
 +        "(then iboot= is optional and ignored)");
      object_class_property_add_str(klass, "nand", n45_get_nand_path, n45_set_nand_path);
      object_class_property_set_description(klass, "nand", "NAND directory: an image store (geometry.json, cs<N>.pages) or bank<N>/<page>.page");

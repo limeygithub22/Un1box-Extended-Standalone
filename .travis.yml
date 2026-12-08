@@ -1,0 +1,129 @@
+# Travis CI build for iOS guest packages (itpacks).
+# GitHub's free macOS runners are not allocating to this fork, so this builds
+# them on Travis CI's macOS environment instead.
+#
+# Setup:
+#   1. Go to https://travis-ci.com and sign in with GitHub.
+#   2. Enable this repository in Travis CI.
+#   3. (Optional) Add a GitHub token as GITHUB_TOKEN in Travis env vars for
+#      release uploads: Travis Dashboard → Repo → Settings → Environment Variables.
+#   4. Push a commit or tag to trigger a build.
+#
+# Artifacts are collected by Travis (available 30 days) and, if GITHUB_TOKEN is
+# set, uploaded to a GitHub release (permanent).
+
+os: osx
+osx_image: xcode14
+language: generic
+
+env:
+  global:
+    - ENGINE_REPO=KlugKlugTG/qemu-ios
+    - ENGINE_REF=1955aea6930119c34b968c0596dc3cd72d67e839
+
+before_install:
+  - brew install ldid jq gh
+
+script:
+  - |
+    set -euo pipefail
+
+    echo "=== Check out engine source ==="
+    git clone --depth 1 "https://github.com/$ENGINE_REPO.git" qemu-ios
+    git -C qemu-ios fetch --depth 1 origin "$ENGINE_REF"
+    git -C qemu-ios checkout "$ENGINE_REF"
+
+    echo "=== Apply engine patch series ==="
+    git -C qemu-ios apply "$TRAVIS_BUILD_DIR"/ci/engine-patches/*.patch
+
+    echo "=== Download and verify legacy iOS SDKs ==="
+    mkdir -p "$TRAVIS_TMPDIR/guest-sdk-archives" "$TRAVIS_TMPDIR/guest-sdks"
+    SDK31="$TRAVIS_TMPDIR/guest-sdk-archives/iPhoneOS3.1.3.sdk.tbz2"
+    SDK32="$TRAVIS_TMPDIR/guest-sdk-archives/iPhoneOS3.2.sdk.tbz2"
+    [ -s "$SDK31" ] || gh api -H 'Accept: application/vnd.github.raw' \
+      /repos/qianjigui/iOS-sdks/git/blobs/030f5aab50534fb8b0cd1d5764810cb7424b721c > "$SDK31"
+    [ -s "$SDK32" ] || gh api -H 'Accept: application/vnd.github.raw' \
+      /repos/qianjigui/iOS-sdks/git/blobs/8cb07f5a5fa988e27bc4f55e795000c36ffa8b1a > "$SDK32"
+    echo '7ccc15923bc9be1a4bd234a41bac38f3fea088f1d83a3b18163b4251dccaedd5  '"$SDK31" | shasum -a 256 -c -
+    echo '2098e67e2a026abf238fb2ff4bb990871b0286b717590854b4c4ad566e6d5be3  '"$SDK32" | shasum -a 256 -c -
+    tar -xjf "$SDK31" -C "$TRAVIS_TMPDIR/guest-sdks"
+    tar -xjf "$SDK32" -C "$TRAVIS_TMPDIR/guest-sdks"
+
+    echo "=== Prepare build tools ==="
+    xcodebuild -version
+    xcrun --find clang
+    xcrun ld -v
+    command -v ldid >/dev/null || brew install ldid
+    command -v jq >/dev/null || brew install jq
+
+    echo "=== Build guest packages serial 49 ==="
+    OUT="$TRAVIS_TMPDIR/guest-package"
+    EXPORT="$TRAVIS_TMPDIR/guest-export"
+    rm -rf "$OUT" "$EXPORT"
+    mkdir -p "$OUT/guest-tools"
+
+    if ! ARMV6_SDK="$TRAVIS_TMPDIR/guest-sdks/iPhoneOS3.1.3.sdk" \
+         IPAD_SDK="$TRAVIS_TMPDIR/guest-sdks/iPhoneOS3.2.sdk" \
+         bash qemu-ios/contrib/export-guest-artifacts.sh "$EXPORT"; then
+      [ -f "$EXPORT/build.log" ] && tail -200 "$EXPORT/build.log" || true
+      exit 1
+    fi
+
+    if grep -q 'guest-package: warning:' "$EXPORT/build.log"; then
+      cat "$EXPORT/build.log"
+      echo '::error::guest package build emitted warnings; refusing to upload partial packages'
+      exit 1
+    fi
+
+    test "$(sed -n 's/^serial //p' qemu-ios/contrib/guest-package/VERSION)" = 49
+    grep -E 'armv6 serial 49|armv7 serial 49|serial 49' "$EXPORT/build.log"
+
+    git -C qemu-ios rev-parse HEAD > "$OUT/ENGINE_REVISION"
+    cp -a "$EXPORT/ipad-guest-tools/." "$OUT/guest-tools/"
+    cp -p "$OUT/guest-tools/armv6.itpack" "$OUT/armv6.itpack"
+    cp -p "$OUT/guest-tools/armv7.itpack" "$OUT/armv7.itpack"
+
+    for required in \
+      armv6.itpack armv7.itpack it_seal it_keybag it_keybag-armv6 \
+      OpenGLES OpenGLES-1x gles-names.h opengles-1x.exports \
+      it_initialize it_mobilegestalt launchd-cache-template httpget-armv7 \
+      libappsync.dylib libappsync-legacy.dylib appsync-launch \
+      it_agent it_typein.dylib sblaunch sbdlicon itproxy ittrust
+    do
+      test -s "$OUT/guest-tools/$required"
+    done
+
+    shasum -a 256 "$OUT/armv6.itpack" "$OUT/armv7.itpack" | tee "$OUT/SHA256SUMS"
+
+    # Stage artifacts in the build directory for Travis to collect
+    mkdir -p "$TRAVIS_BUILD_DIR/travis-artifacts"
+    cp "$OUT/armv6.itpack" "$TRAVIS_BUILD_DIR/travis-artifacts/"
+    cp "$OUT/armv7.itpack" "$TRAVIS_BUILD_DIR/travis-artifacts/"
+    cp "$OUT/SHA256SUMS" "$TRAVIS_BUILD_DIR/travis-artifacts/"
+    cp "$OUT/ENGINE_REVISION" "$TRAVIS_BUILD_DIR/travis-artifacts/"
+    cp -r "$OUT/guest-tools" "$TRAVIS_BUILD_DIR/travis-artifacts/"
+    # Zip guest-tools for release upload (Travis uploads individual files, not dirs)
+    (cd "$OUT" && zip -r "$TRAVIS_BUILD_DIR/travis-artifacts/guest-tools.zip" guest-tools/)
+
+    echo "=== Build complete ==="
+    cat "$OUT/SHA256SUMS"
+
+addons:
+  artifacts:
+    paths:
+      - travis-artifacts/
+
+# Optional: upload to GitHub release if GITHUB_TOKEN is set in Travis env vars.
+# Create a GitHub personal access token with 'repo' scope and add it as
+# GITHUB_TOKEN in Travis: Dashboard → Repo → Settings → Environment Variables.
+# If GITHUB_TOKEN is not set, this step is skipped (artifacts still available
+# via Travis's addon.artifacts for 30 days).
+deploy:
+  provider: releases
+  api_key: "$GITHUB_TOKEN"
+  file_glob: true
+  file: travis-artifacts/*
+  skip_cleanup: true
+  on:
+    all_branches: true
+    condition: '-n "$GITHUB_TOKEN"'

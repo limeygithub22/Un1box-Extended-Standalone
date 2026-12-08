@@ -1,1 +1,173 @@
-PLACEHOLDER
+From f375f759ccc12e532466e69ac71f3660e153abfd Mon Sep 17 00:00:00 2001
+From: Un1box <ci@un1box>
+Date: Fri, 27 Nov 2026 09:32:23 +0000
+Subject: [PATCH] engine: SDIO/fullmac link retry watchdog
+
+---
+ hw/arm/bcm_fullmac.c         | 54 ++++++++++++++++++++++++++++++++++++
+ hw/arm/ipod_touch_sdio.c     |  6 +++-
+ include/hw/net/bcm_fullmac.h |  4 +++
+ 3 files changed, 63 insertions(+), 1 deletion(-)
+
+diff --git a/hw/arm/bcm_fullmac.c b/hw/arm/bcm_fullmac.c
+index b6c062c8ca..0f6561e8c6 100644
+--- a/hw/arm/bcm_fullmac.c
++++ b/hw/arm/bcm_fullmac.c
+@@ -283,6 +283,15 @@ static bool bcm_escan_request(BCMFullmacState *s, const uint8_t *data,
+     return true;
+ }
+ 
++/* How long after a join the guest is given to use it, and how many times the association events
++ * are repeated. iOS 5 is why this exists: its first wifid scan lands about when the auto-join
++ * timer does, and the join that arrives in the middle of that scan is lost -- the driver drops
++ * it, the model believes itself associated, the Wi-Fi pane lists the network from the scan and
++ * the guest never gets a link or a lease (a browser sits on "Loading"). A guest that took the
++ * link says so within a second: its DHCP request is the first frame it hands the dongle. */
++#define SDIO_LINK_CHECK_NS (4 * NANOSECONDS_PER_SECOND)
++#define SDIO_LINK_RETRIES_MAX 4
++
+ static void bcm_fullmac_credit_map(BCMFullmacState *s)
+ {
+     if (s->fws_supported && (s->fws_tlv & 4)) {
+@@ -303,6 +312,12 @@ static void sdio_send_assoc_events(BCMFullmacState *s)
+     sdpcm_send_event(s, WLC_E_ASSOC, 0, 0);
+     sdpcm_send_event(s, WLC_E_SET_SSID, 0, 0);
+     sdpcm_send_event(s, WLC_E_LINK, 0, WLC_EVENT_MSG_LINK);
++    /* Look in a few seconds at whether the guest used the link (sdio_link_check). */
++    s->link_frames = s->guest_frames;
++    if (s->link_timer) {
++        timer_mod(s->link_timer,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SDIO_LINK_CHECK_NS);
++    }
+ }
+ 
+ /*
+@@ -332,6 +347,7 @@ static void sdio_handle_set_ssid(BCMFullmacState *s, const uint8_t *payload,
+     }
+ 
+     trace_sdio("[SDIO] WLC_SET_SSID '%s': associating\n", ssid);
++    s->link_retries = 0;   /* the driver is asking again: watch this join from the start */
+     sdio_send_assoc_events(s);
+ }
+ 
+@@ -385,6 +401,7 @@ static void sdio_arm_autojoin(BCMFullmacState *s)
+     if (s->associated || !s->join_timer) {
+         return;
+     }
++    s->link_retries = 0;   /* a new arming (the host's interface came up): a new budget */
+     if (v && strtod(v, NULL) > 0) {
+         delay = strtod(v, NULL);
+     }
+@@ -392,6 +409,36 @@ static void sdio_arm_autojoin(BCMFullmacState *s)
+                                  (int64_t)(delay * NANOSECONDS_PER_SECOND));
+ }
+ 
++/*
++ * A join the guest never took. The events above are what a dongle reports, but the driver can be
++ * busy with its own work when they arrive, and a join reported during a scan is lost for good --
++ * with the model believing itself associated, nothing ever repeats it. The guest's own traffic is
++ * the proof that the link is real: DHCP leaves within a second of a link the driver accepted. So
++ * a join with no frame from the guest after it is sent again, a few times, and only while no scan
++ * is outstanding (joining mid-scan is what the driver drops in the first place).
++ */
++static void sdio_link_check(void *opaque)
++{
++    BCMFullmacState *s = (BCMFullmacState *)opaque;
++
++    if (!s->associated || s->guest_frames != s->link_frames) {
++        return;   /* not associated, or the guest is using the link: nothing to repair */
++    }
++    if (!s->iscan_reported) {
++        trace_sdio("[SDIO] the guest has not used the link, and a scan is outstanding\n");
++        timer_mod(s->link_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                  2 * NANOSECONDS_PER_SECOND);
++        return;
++    }
++    if (s->link_retries >= SDIO_LINK_RETRIES_MAX) {
++        trace_sdio("[SDIO] the guest never used the link; leaving it alone\n");
++        return;
++    }
++    s->link_retries++;
++    trace_sdio("[SDIO] the guest has not used the link: associating again (%u)\n", s->link_retries);
++    sdio_send_assoc_events(s);
++}
++
+ /*
+  * How long this build's CDC header is, latched from the request.
+  *
+@@ -749,6 +796,9 @@ void bcm_fullmac_tx_data(BCMFullmacState *s, const uint8_t *payload,
+         hexdump_frame("guest frame", payload + chosen, len - chosen);
+     }
+ 
++    /* The guest is talking: the link watchdog reads this (sdio_link_check). Counted even with no
++     * backend, because the frame proves the driver came up on the join either way. */
++    s->guest_frames++;
+     if (!s->nic) {
+         return;
+     }
+@@ -819,6 +869,7 @@ void bcm_fullmac_init(BCMFullmacState *s, BCMFullmacSend send,
+     memcpy(s->country, "US", 3);
+     s->scan_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sdio_scan_complete, s);
+     s->join_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sdio_autojoin, s);
++    s->link_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sdio_link_check, s);
+     bcm_fullmac_reset(s);
+ }
+ 
+@@ -826,8 +877,10 @@ void bcm_fullmac_reset(BCMFullmacState *s)
+ {
+     timer_del(s->scan_timer);
+     timer_del(s->join_timer);
++    timer_del(s->link_timer);
+     s->dongle_started = s->associated = s->host_netif = false;
+     s->iscan_reported = true;
++    s->link_retries = s->guest_frames = s->link_frames = 0;
+     s->escan_pending = false;
+     s->escan_sync_id = 0;
+     s->escan_status = 0;
+@@ -841,6 +894,7 @@ void bcm_fullmac_cleanup(BCMFullmacState *s)
+ {
+     timer_free(s->scan_timer);
+     timer_free(s->join_timer);
++    timer_free(s->link_timer);
+     if (s->nic) {
+         qemu_del_nic(s->nic);
+     }
+diff --git a/hw/arm/ipod_touch_sdio.c b/hw/arm/ipod_touch_sdio.c
+index 5c4deb04ac..545331190a 100644
+--- a/hw/arm/ipod_touch_sdio.c
++++ b/hw/arm/ipod_touch_sdio.c
+@@ -1140,7 +1140,7 @@ static const VMStateDescription vmstate_sdio_escan = {
+ 
+ static const VMStateDescription vmstate_ipod_touch_sdio = {
+     .name = TYPE_IPOD_TOUCH_SDIO,
+-    .version_id = 1,
++    .version_id = 2,               /* 2: the link watchdog's state (link_timer and its counters) */
+     .minimum_version_id = 1,
+     .pre_load = sdio_pre_load,
+     .post_load = sdio_post_load,
+@@ -1175,6 +1175,10 @@ static const VMStateDescription vmstate_ipod_touch_sdio = {
+         VMSTATE_TIMER_PTR(irq_timer, IPodTouchSDIOState),
+         VMSTATE_TIMER_PTR(fullmac.scan_timer, IPodTouchSDIOState),
+         VMSTATE_TIMER_PTR(fullmac.join_timer, IPodTouchSDIOState),
++        VMSTATE_TIMER_PTR_V(fullmac.link_timer, IPodTouchSDIOState, 2),
++        VMSTATE_UINT32_V(fullmac.link_retries, IPodTouchSDIOState, 2),
++        VMSTATE_UINT32_V(fullmac.guest_frames, IPodTouchSDIOState, 2),
++        VMSTATE_UINT32_V(fullmac.link_frames, IPodTouchSDIOState, 2),
+         VMSTATE_SINGLE(backplane, IPodTouchSDIOState, 1, vmstate_sdio_backplane, GHashTable *),
+         VMSTATE_SINGLE(rx_fifo, IPodTouchSDIOState, 1, vmstate_sdio_frames, GQueue *),
+         VMSTATE_END_OF_LIST()
+diff --git a/include/hw/net/bcm_fullmac.h b/include/hw/net/bcm_fullmac.h
+index c728231aad..4adaeec6da 100644
+--- a/include/hw/net/bcm_fullmac.h
++++ b/include/hw/net/bcm_fullmac.h
+@@ -180,6 +180,10 @@ typedef struct BCMFullmacState {
+     NICState *nic;
+     NICConf conf;
+     QEMUTimer *scan_timer, *join_timer;
++    QEMUTimer *link_timer;   /* re-asserts a join the guest never used (sdio_link_check) */
++    uint32_t link_retries;   /* associations re-sent for the current join */
++    uint32_t guest_frames;   /* frames the guest has handed the dongle */
++    uint32_t link_frames;    /* guest_frames when the join was last reported */
+     uint8_t bssid[6];
+     char country[3];
+     uint32_t toe, toe_ol;

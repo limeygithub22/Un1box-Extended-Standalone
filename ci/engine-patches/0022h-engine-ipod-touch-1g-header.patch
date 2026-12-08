@@ -11,4 +11,3 @@
 +    bool aes_mode_readback;
 +    bool nor_dma_done;
      uint32_t tvout_workaround;
-

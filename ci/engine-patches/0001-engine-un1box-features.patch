@@ -1,0 +1,1112 @@
+From a833a78977797f7acede5fd2607ad14037e6de9a Mon Sep 17 00:00:00 2001
+From: Un1box <ci@un1box>
+Date: Fri, 27 Nov 2026 09:32:23 +0000
+Subject: [PATCH] engine: Un1box features
+
+---
+ accel/tcg/tcg-all.c                   |  25 +++-
+ contrib/guest-package/VERSION         |   2 +-
+ contrib/macos-app/qemu-macos-extras.c |  39 ++++++
+ contrib/macos-app/qemu-macos-extras.h |  21 ++-
+ hw/arm/gles-host-ahb.c.inc            |  93 ++++++++++--
+ hw/arm/gles-host-present-async.c.inc  |  12 +-
+ hw/arm/guest-gles.c                   |  59 ++++++++
+ hw/arm/host-camera.c                  | 194 ++++++++++++++++++++++++++
+ hw/arm/meson.build                    |   2 +-
+ hw/arm/s5l8930_isp.c                  |  50 ++++++-
+ include/hw/arm/guest-services/gles.h  |  10 ++
+ include/hw/arm/host-camera.h          |  78 +++++++++++
+ include/hw/arm/s5l8930-isp-camera.h   |  79 +++++++++++
+ target/arm/tcg/translate.c            |  50 ++++++-
+ tests/unit/meson.build                |   1 +
+ tests/unit/test-s5l8930-isp-camera.c  |  51 +++++++
+ util/oslib-posix.c                    |  15 ++
+ 17 files changed, 753 insertions(+), 28 deletions(-)
+ create mode 100644 hw/arm/host-camera.c
+ create mode 100644 include/hw/arm/host-camera.h
+ create mode 100644 include/hw/arm/s5l8930-isp-camera.h
+ create mode 100644 tests/unit/test-s5l8930-isp-camera.c
+
+diff --git a/accel/tcg/tcg-all.c b/accel/tcg/tcg-all.c
+index 5e6d10f3d4..a697f01c79 100644
+--- a/accel/tcg/tcg-all.c
++++ b/accel/tcg/tcg-all.c
+@@ -113,9 +113,23 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
+     TCGState *s = TCG_STATE(as);
+     unsigned max_threads = 1;
+ 
++    /*
++     * Both fast paths were experiments that had to be enabled by hand. Each was ahead in every
++     * interleaved pair measured on the phones (PERFORMANCE.md: the inlined TB lookup hit 6 of 6,
++     * the indirect side table +2.2% in 3 of 3, LT Bench icall 29.7 -> 13.4 ns and runloop
++     * 9.4 -> 8.0 us), and a vCPU-bound guest -- every game on the iPod touch 4G -- pays for the
++     * lookup on every block exit. Android runs them by default now; the same names with "off"
++     * remain the A/B arm on every host, and the inlined lookup still makes the vCPU accounting
++     * use its legacy path.
++     */
++#ifdef __ANDROID__
++    const bool fast_path_default = true;
++#else
++    const bool fast_path_default = false;
++#endif
+     const char *inline_lookup = getenv("LT_TB_LOOKUP_INLINE");
+-    tcg_inline_tb_lookup = inline_lookup && strcmp(inline_lookup, "off") &&
+-                           strcmp(inline_lookup, "0");
++    tcg_inline_tb_lookup = inline_lookup ? strcmp(inline_lookup, "off") && strcmp(inline_lookup, "0")
++                                         : fast_path_default;
+     /* LT_MASKED_IRQ_FAST=off: take the BQL for every pending-interrupt check (A/B). */
+     const char *masked_irq = getenv("LT_MASKED_IRQ_FAST");
+     tcg_masked_irq_fast = !(masked_irq && (!strcmp(masked_irq, "off") || !strcmp(masked_irq, "0")));
+@@ -125,13 +139,16 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
+ 
+     const char *indirect_l2 = getenv("LT_IBTC_L2");
+     const char *indirect_prof = getenv("LT_IBTC_L2_PROF");
+-    bool l2_on = indirect_l2 && strcmp(indirect_l2, "off") &&
+-                 strcmp(indirect_l2, "0");
++    bool l2_on = indirect_l2 ? strcmp(indirect_l2, "off") && strcmp(indirect_l2, "0")
++                             : fast_path_default;
+     bool l2_prof = indirect_prof && strcmp(indirect_prof, "off") &&
+                    strcmp(indirect_prof, "0");
+     /* The generated site cache and this side table share single-vCPU rules. */
+     bool single_vcpu = ms->smp.cpus == 1 && ms->smp.max_cpus == 1;
+     tcg_indirect_l2_init(l2_on && single_vcpu, l2_prof && single_vcpu);
++    if (l2_on && single_vcpu) {
++        fprintf(stderr, "[tcg] indirect-l2=on\n");
++    }
+ 
+ #ifndef CONFIG_USER_ONLY
+     CPUClass *cc = CPU_CLASS(object_class_by_name(target_cpu_type()));
+diff --git a/contrib/guest-package/VERSION b/contrib/guest-package/VERSION
+index ab81c5b769..8d02785112 100644
+--- a/contrib/guest-package/VERSION
++++ b/contrib/guest-package/VERSION
+@@ -1,2 +1,2 @@
+-serial 48
++serial 49
+ version 1.1.39
+diff --git a/contrib/macos-app/qemu-macos-extras.c b/contrib/macos-app/qemu-macos-extras.c
+index d08cfe1e5e..8a3b4dbf2f 100644
+--- a/contrib/macos-app/qemu-macos-extras.c
++++ b/contrib/macos-app/qemu-macos-extras.c
+@@ -39,6 +39,7 @@
+ #include "qemu-macos-extras.h"
+ #include "hw/misc/ios_vibrator.h"
+ #include "hw/arm/host-mic.h"
++#include "hw/arm/host-camera.h"
+ 
+ /*
+  * system/main.c (replaced by qemu-ios-entry.c) defined this; ui/cocoa.m still
+@@ -1111,3 +1112,41 @@ int qemu_ios_microphone_state(uint32_t *rate, uint32_t *queued, uint64_t *pushed
+     }
+     return state.capturing ? 1 : 0;
+ }
++
++/*
++ * The phone's camera into the emulated device's ISP.
++ *
++ * The bridge is the engine's, not a device's: the app writes a frame whenever its camera has one,
++ * the ISP takes the newest when it draws the next one, and neither waits for the other. Nothing
++ * here touches guest memory or the device state, so it is safe to call from any thread, including
++ * before a machine exists -- a frame written early is just the first viewfinder picture.
++ */
++int qemu_ios_camera_write(int sensor, const void *nv12, uint32_t width, uint32_t height)
++{
++    return host_camera_write(sensor, nv12, width, height);
++}
++
++void qemu_ios_camera_flush(void)
++{
++    host_camera_flush();
++}
++
++int32_t qemu_ios_camera_sensor(void)
++{
++    return host_camera_active();
++}
++
++void qemu_ios_camera_state(int sensor, uint64_t *pushed, uint64_t *taken, uint64_t *replaced,
++                           uint32_t *width, uint32_t *height)
++{
++    unsigned w = 0, h = 0;
++
++    (void)sensor;   /* one mailbox serves whichever camera the guest is on */
++    host_camera_counts(pushed, taken, replaced, &w, &h);
++    if (width) {
++        *width = w;
++    }
++    if (height) {
++        *height = h;
++    }
++}
+diff --git a/contrib/macos-app/qemu-macos-extras.h b/contrib/macos-app/qemu-macos-extras.h
+index 4e31244480..170fc2291f 100644
+--- a/contrib/macos-app/qemu-macos-extras.h
++++ b/contrib/macos-app/qemu-macos-extras.h
+@@ -127,9 +127,28 @@ const char *qemu_ios_build_id(void);
+ /* This C API's version, major << 16 | minor. A minor bump only adds entry points;
+  * a major bump removes or changes one, and a host built for another major refuses
+  * the dylib. */
+-#define QEMU_IOS_API_VERSION ((2u << 16) | 4u)
++#define QEMU_IOS_API_VERSION ((2u << 16) | 5u)
+ uint32_t qemu_ios_api_version(void);
+ 
++/*
++ * The phone's camera into the emulated device. sensor is 0 for the back one and 1 for the front;
++ * nv12 is one frame, luma then interleaved chroma, no padding, at width x height, and it is
++ * copied, so the caller keeps its buffer. 1 when accepted, 0 when this engine has no A4 ISP, and
++ * -1 for something that is not a frame.
++ *
++ * The newest frame wins: a write over a frame nobody has drawn replaces it, which is what a
++ * viewfinder does and why a slow guest costs a drop rather than a delay. qemu_ios_camera_sensor is
++ * the camera the guest's driver last named.
++ */
++int qemu_ios_camera_write(int sensor, const void *nv12, uint32_t width, uint32_t height);
++/* Drop the held frame; the ISP's own test pattern resumes until the next write. */
++void qemu_ios_camera_flush(void);
++int32_t qemu_ios_camera_sensor(void);
++/* Frames written, frames the ISP drew, frames replaced before anything drew them, and the size of
++ * the picture being held. Every out pointer may be NULL. */
++void qemu_ios_camera_state(int sensor, uint64_t *pushed, uint64_t *taken, uint64_t *replaced,
++                           uint32_t *width, uint32_t *height);
++
+ /* Machine controls. */
+ void qemu_ios_ui_pause(void);
+ void qemu_ios_ui_resume(void);
+diff --git a/hw/arm/gles-host-ahb.c.inc b/hw/arm/gles-host-ahb.c.inc
+index 27893f1ccd..e0cbb5b756 100644
+--- a/hw/arm/gles-host-ahb.c.inc
++++ b/hw/arm/gles-host-ahb.c.inc
+@@ -23,12 +23,14 @@
+ typedef struct GLESAhb {
+     AHardwareBuffer *buffer;
+     EGLImageKHR image;
++    size_t stride;      /* row pitch in bytes, asked once at attach */
+     bool rgba;          /* R8G8B8A8 storage: rows need a byte swap for BGRA */
+ } GLESAhb;
+ 
+ /* Optional bounded frame-path markers, separate from user profiling. Off adds
+  * no clock reads; enabled producers only append to the existing memory trace.
+- * Stages: 1 GPU completion, 2 description, 3 CPU map, 4 CPU unmap. */
++ * Stages: 1 GPU completion, 2 row pitch, 3 CPU map, 4 CPU unmap. Stage 1
++ * reports whether it waited on a fence (1) or drained the pipeline (0). */
+ static bool gles_ahb_path_on;
+ 
+ static inline void gles_ahb_path(unsigned event, GLESAhb *a, unsigned stage,
+@@ -145,6 +147,11 @@ static bool gles_ahb_attach(GLESAhb *a, uint32_t width, uint32_t height)
+             a->buffer = NULL;
+             continue;
+         }
++        /* The surface's description is fixed for its lifetime, and gralloc may pad
++         * the rows the allocation was asked for, so ask once here rather than once a
++         * present -- on the vCPU in the synchronous path. */
++        gles_ahb_api.describe(a->buffer, &desc);
++        a->stride = (size_t)desc.stride * 4;
+         a->image = gles_ahb_api.create_image(gles_egl_display, EGL_NO_CONTEXT,
+                                              EGL_NATIVE_BUFFER_ANDROID,
+                                              gles_ahb_api.client_buffer(a->buffer),
+@@ -161,28 +168,96 @@ static bool gles_ahb_attach(GLESAhb *a, uint32_t width, uint32_t height)
+     return false;
+ }
+ 
++/*
++ * A native fence for the frame the GPU is drawing, for the lock below to wait on -- the same sync
++ * the asynchronous present hands to AHardwareBuffer_lock. A CPU lock has no implicit sync with GPU
++ * writes, and without a fence the only way to wait was glFinish(), which drains every queue in the
++ * context; the wait then also happens on the vCPU instead of in the kernel's fence wait. This is
++ * the synchronous present's path: a driver with no eglDupNativeFenceFDANDROID, LT_PRESENT_ASYNC=off,
++ * a present that has to finish here, and every run with the frame metrics on (they read the frame
++ * on the vCPU), so it is also part of what a profile capture costs.
++ */
++static struct {
++    int state;                  /* -1 not asked yet, 0 no fences, 1 fences */
++    EGLSyncKHR (*create)(EGLDisplay, EGLenum, const EGLint *);
++    int (*dup_fd)(EGLDisplay, EGLSyncKHR);
++    EGLBoolean (*destroy)(EGLDisplay, EGLSyncKHR);
++} gles_ahb_fence_api = { .state = -1 };
++
++static int gles_ahb_frame_fence(void)
++{
++    static const EGLint attrs[] = {
++        EGL_SYNC_NATIVE_FENCE_FD_ANDROID, EGL_NO_NATIVE_FENCE_FD_ANDROID, EGL_NONE,
++    };
++    const char *mode;
++    EGLSyncKHR sync;
++    int fd;
++
++    if (gles_ahb_fence_api.state < 0) {
++        mode = getenv("LT_AHB_FENCE");
++        if (mode && (!strcmp(mode, "off") || !strcmp(mode, "0"))) {
++            gles_ahb_fence_api.state = 0;
++        } else if (gles_egl_display == EGL_NO_DISPLAY) {
++            return -1;          /* no context yet: ask again next time */
++        } else {
++            gles_ahb_fence_api.create = (EGLSyncKHR (*)(EGLDisplay, EGLenum, const EGLint *))
++                eglGetProcAddress("eglCreateSyncKHR");
++            gles_ahb_fence_api.dup_fd = (int (*)(EGLDisplay, EGLSyncKHR))
++                eglGetProcAddress("eglDupNativeFenceFDANDROID");
++            gles_ahb_fence_api.destroy = (EGLBoolean (*)(EGLDisplay, EGLSyncKHR))
++                eglGetProcAddress("eglDestroySyncKHR");
++            gles_ahb_fence_api.state = gles_ahb_fence_api.create && gles_ahb_fence_api.dup_fd &&
++                                       gles_ahb_fence_api.destroy;
++            if (!gles_ahb_fence_api.state) {
++                fprintf(stderr, "[gles-ahb] no native fence; the present waits with glFinish\n");
++            }
++        }
++    }
++    if (gles_ahb_fence_api.state <= 0) {
++        return -1;
++    }
++    sync = gles_ahb_fence_api.create(gles_egl_display, EGL_SYNC_NATIVE_FENCE_ANDROID, attrs);
++    if (sync == EGL_NO_SYNC_KHR) {
++        return -1;
++    }
++    glFlush();                  /* the fence is only reached once the frame is submitted */
++    fd = gles_ahb_fence_api.dup_fd(gles_egl_display, sync);
++    gles_ahb_fence_api.destroy(gles_egl_display, sync);
++    return fd;
++}
++
+ /* The rendered rows, bottom row first as GL draws them; NULL on failure. */
+ static const uint8_t *gles_ahb_lock(GLESAhb *a, size_t *stride)
+ {
+-    AHardwareBuffer_Desc desc;
++    size_t pitch = a->stride;
+     void *p = NULL;
++    int fence;
+ 
+     /* No implicit sync between GPU writes and a CPU lock: wait for the frame. */
+     gles_ahb_path(IOS_FP_AHB_STAGE_BEGIN, a, 1, 0);
+-    glFinish();
+-    gles_ahb_path(IOS_FP_AHB_STAGE_END, a, 1, 0);
++    fence = gles_ahb_frame_fence();
++    if (fence < 0) {
++        glFinish();             /* no fence: wait for the whole pipeline here, as before */
++    }
++    gles_ahb_path(IOS_FP_AHB_STAGE_END, a, 1, fence >= 0);
+     gles_ahb_path(IOS_FP_AHB_STAGE_BEGIN, a, 2, 0);
+-    gles_ahb_api.describe(a->buffer, &desc);
+-    gles_ahb_path(IOS_FP_AHB_STAGE_END, a, 2, 0);
++    if (!pitch) {               /* the description could not be read at attach */
++        AHardwareBuffer_Desc desc;
++
++        gles_ahb_api.describe(a->buffer, &desc);
++        pitch = (size_t)desc.stride * 4;
++        a->stride = pitch;
++    }
++    gles_ahb_path(IOS_FP_AHB_STAGE_END, a, 2, pitch != 0);
+     gles_ahb_path(IOS_FP_AHB_STAGE_BEGIN, a, 3, 0);
+     int result = gles_ahb_api.lock(a->buffer,
+-                                 AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1,
++                                 AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, fence,
+                                  NULL, &p);
+     gles_ahb_path(IOS_FP_AHB_STAGE_END, a, 3, result);
+-    if (result != 0) {
++    if (result != 0 || !pitch) {
+         return NULL;
+     }
+-    *stride = (size_t)desc.stride * 4;
++    *stride = pitch;
+     return p;
+ }
+ 
+diff --git a/hw/arm/gles-host-present-async.c.inc b/hw/arm/gles-host-present-async.c.inc
+index f7efd28eff..2b6890f6fd 100644
+--- a/hw/arm/gles-host-present-async.c.inc
++++ b/hw/arm/gles-host-present-async.c.inc
+@@ -240,7 +240,6 @@ static bool gles_present_async_submit(CPUState *cpu, uint32_t base, uint32_t str
+     GlesPresentPrep *prep = gpa_prep;
+     uint64_t first = base & TARGET_PAGE_MASK, end = (uint64_t)base + (uint64_t)(rh - 1) * stride + rw * 4;
+     size_t npages = (end - first + TARGET_PAGE_SIZE - 1) >> TARGET_PAGE_BITS;
+-    AHardwareBuffer_Desc desc;
+     EGLSyncKHR sync;
+     uint64_t seq;
+     int fence = -1;
+@@ -286,7 +285,12 @@ static bool gles_present_async_submit(CPUState *cpu, uint32_t base, uint32_t str
+     if (!prep) {
+         qatomic_set(&gpa.issued, seq);
+     }
+-    gles_ahb_api.describe(gh.ahb.buffer, &desc);
++    if (!gh.ahb.stride) {
++        AHardwareBuffer_Desc desc;
++
++        gles_ahb_api.describe(gh.ahb.buffer, &desc);
++        gh.ahb.stride = (size_t)desc.stride * 4;
++    }
+     if (gh.ahb.rgba && gpa.row_len < (size_t)rw * 4) {
+         g_free(gpa.row);
+         gpa.row = g_malloc((size_t)rw * 4);
+@@ -298,7 +302,7 @@ static bool gles_present_async_submit(CPUState *cpu, uint32_t base, uint32_t str
+     gpa.fence = fence;
+     gpa.buffer = gh.ahb.buffer;
+     gpa.rgba = gh.ahb.rgba;
+-    gpa.src_stride = (size_t)desc.stride * 4;
++    gpa.src_stride = gh.ahb.stride;
+     gpa.rw = rw;
+     gpa.rh = rh;
+     gpa.stride = stride;
+@@ -336,7 +340,7 @@ static GlesPresentPrep *gles_present_async_prepare(CPUState *cpu, uint32_t ctx,
+     size_t npages;
+ 
+     if (qatomic_load_acquire(&gpa.state) <= 0 || !qatomic_read(&gpa.queue) || !h ||
+-        !h->ahb.buffer || !h->iosurface || gles_swizzle || a[4] != GLES_SURFACE_BGRA32 || !base || !w || !rh ||
++        !h->ahb.buffer || !h->ahb.stride || !h->iosurface || gles_swizzle || a[4] != GLES_SURFACE_BGRA32 || !base || !w || !rh ||
+         !h->drawable_announced || w != h->drawable_width || rh != h->drawable_height ||
+         stride < w * 4 || end > UINT32_MAX) {
+         return NULL;
+diff --git a/hw/arm/guest-gles.c b/hw/arm/guest-gles.c
+index bd8afd653f..8a0985b5f7 100644
+--- a/hw/arm/guest-gles.c
++++ b/hw/arm/guest-gles.c
+@@ -154,6 +154,65 @@ bool guest_rw_ram(CPUState *cpu, uint64_t va, uint8_t *buf, size_t len, bool wri
+     return true;
+ }
+ 
++/*
++ * A presented frame's destination pages, resolved once for the whole frame.
++ *
++ * The copy wrote each row with its own gles_guest_rw: a 960x640 frame made 640 of them, each probing
++ * its page, looking up the current mmu index and splitting the row at the page boundary, to write
++ * 2.4 MB through pointers that are the same for every row. Nothing runs in the guest while a present
++ * copies, so the mapping cannot change under it. Only pages the caller's TLB resolves to plain RAM
++ * are taken; a page that needs the full path (a fault to be raised, MMIO, dirty tracking) fails the
++ * whole map and the caller keeps its row-at-a-time loop, which is what reissues the present.
++ */
++static uint8_t **gles_pages_host;
++static size_t gles_pages_cap;
++
++bool gles_guest_pages_map(GlesGuestPages *pages, CPUState *cpu, uint64_t va, uint64_t end)
++{
++    CPUArchState *env = cpu_env(cpu);
++    int idx = cpu_mmu_index(cpu, false);
++    uint64_t first = va & ~((uint64_t)TARGET_PAGE_SIZE - 1);
++    size_t npages;
++
++    if (end < va || end > UINT32_MAX) {
++        return false;
++    }
++    npages = (end - first + TARGET_PAGE_SIZE - 1) >> TARGET_PAGE_BITS;
++    if (gles_pages_cap < npages) {
++        gles_pages_host = g_renew(uint8_t *, gles_pages_host, npages);
++        gles_pages_cap = npages;
++    }
++    for (size_t i = 0; i < npages; i++) {
++        void *host;
++
++        if (probe_access_flags(env, first + i * TARGET_PAGE_SIZE, 0, MMU_DATA_STORE, idx,
++                               true, &host, 0) || !host) {
++            return false;
++        }
++        gles_pages_host[i] = host;
++    }
++    pages->first = first;
++    pages->npages = npages;
++    pages->page = gles_pages_host;
++    return true;
++}
++
++void gles_guest_pages_write(const GlesGuestPages *pages, uint64_t va,
++                            const void *buf, size_t len)
++{
++    uint64_t off = va - pages->first;
++    size_t done = 0;
++
++    while (done < len) {
++        size_t in = (off + done) & (TARGET_PAGE_SIZE - 1);
++        size_t n = MIN(len - done, TARGET_PAGE_SIZE - in);
++
++        memcpy(pages->page[(off + done) >> TARGET_PAGE_BITS] + in,
++               (const uint8_t *)buf + done, n);
++        done += n;
++    }
++}
++
+ int gles_guest_rw(CPUState *cpu, vaddr va, void *buf, size_t len, bool write)
+ {
+     if (gles_guest_rw_hook) {
+diff --git a/hw/arm/host-camera.c b/hw/arm/host-camera.c
+new file mode 100644
+index 0000000000..84cc328bd1
+--- /dev/null
++++ b/hw/arm/host-camera.c
+@@ -0,0 +1,194 @@
++/*
++ * The phone's camera into the emulated device: the mailbox the app fills and the
++ * ISP empties. See include/hw/arm/host-camera.h for the contract.
++ *
++ * The size limits live here because the two sides disagree about what a frame
++ * is: the app knows the phone's preview sizes (640x480 up to 1280x960), the
++ * guest asks the ISP for whatever mode its driver picked. A frame outside these
++ * bounds is a bug in the caller, and taking it would mean the ISP scaling from a
++ * buffer that is not what it claims -- so it is refused, not truncated.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "hw/arm/host-camera.h"
++#include <pthread.h>
++
++#define HOST_CAMERA_MIN_SIDE    16
++#define HOST_CAMERA_MAX_SIDE    4096
++#define HOST_CAMERA_MAX_FRAME   (HOST_CAMERA_MAX_SIDE * HOST_CAMERA_MAX_SIDE * 3 / 2)
++
++/* A statically initialised lock, because the app may write before any device
++ * exists: there is no point at which it would be safe to initialise one. */
++static pthread_mutex_t camera_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static bool attached;               /* an ISP has been created: frames have a destination */
++static int source = HOST_CAMERA_BACK;   /* which camera the picture came from */
++static int active = HOST_CAMERA_BACK;   /* which camera the guest last named */
++
++static uint8_t *mailbox;            /* the newest frame the app wrote */
++static size_t mailbox_size;
++static unsigned mailbox_width, mailbox_height;
++static uint64_t mailbox_generation;
++static bool unread;                 /* written since the ISP last copied it up */
++
++static uint8_t *snapshot;           /* the ISP's own copy, drawn while it scales */
++static size_t snapshot_size;
++static unsigned snapshot_width, snapshot_height;
++static int snapshot_sensor = HOST_CAMERA_BACK;
++static bool snapshot_valid;
++static uint64_t snapshot_generation;
++
++static uint64_t pushed, taken, replaced;
++
++void host_camera_attach(void)
++{
++    pthread_mutex_lock(&camera_lock);
++    attached = true;
++    g_free(mailbox);
++    mailbox = NULL;
++    mailbox_size = 0;
++    mailbox_width = mailbox_height = 0;
++    mailbox_generation++;
++    unread = false;
++    source = HOST_CAMERA_BACK;
++    active = HOST_CAMERA_BACK;
++    pushed = taken = replaced = 0;
++    pthread_mutex_unlock(&camera_lock);
++}
++
++int host_camera_write(int sensor, const void *nv12, unsigned width, unsigned height)
++{
++    size_t need;
++    uint8_t *copy;
++
++    if (!nv12 || width < HOST_CAMERA_MIN_SIDE || height < HOST_CAMERA_MIN_SIDE ||
++        width > HOST_CAMERA_MAX_SIDE || height > HOST_CAMERA_MAX_SIDE ||
++        (width & 1) || (height & 1)) {
++        return -1;
++    }
++    need = (size_t)width * height * 3 / 2;
++    if (need > HOST_CAMERA_MAX_FRAME) {
++        return -1;
++    }
++    /* Copied outside the lock: the caller's buffer is half a megabyte and the
++     * ISP's own thread must not wait for a copy it is not making. */
++    copy = g_malloc(need);
++    memcpy(copy, nv12, need);
++
++    pthread_mutex_lock(&camera_lock);
++    if (!attached) {
++        pthread_mutex_unlock(&camera_lock);
++        g_free(copy);
++        return 0;
++    }
++    if (unread) {
++        /* An unread frame is replaced, not queued: this is a viewfinder. */
++        replaced++;
++    }
++    g_free(mailbox);
++    mailbox = copy;
++    mailbox_size = need;
++    mailbox_width = width;
++    mailbox_height = height;
++    mailbox_generation++;
++    unread = true;
++    source = sensor == HOST_CAMERA_FRONT ? HOST_CAMERA_FRONT : HOST_CAMERA_BACK;
++    pushed++;
++    pthread_mutex_unlock(&camera_lock);
++    return 1;
++}
++
++void host_camera_snapshot(HostCameraFrame *out)
++{
++    if (!out) {
++        return;
++    }
++    out->data = NULL;
++    out->size = 0;
++    out->width = out->height = 0;
++    out->sensor = HOST_CAMERA_BACK;
++
++    pthread_mutex_lock(&camera_lock);
++    if (snapshot_generation != mailbox_generation) {
++        snapshot_generation = mailbox_generation;
++        if (!mailbox) {
++            snapshot_valid = false;     /* flushed: back to the pattern */
++        } else {
++            if (snapshot_size < mailbox_size) {
++                snapshot = g_realloc(snapshot, mailbox_size);
++                snapshot_size = mailbox_size;
++            }
++            memcpy(snapshot, mailbox, mailbox_size);
++            snapshot_width = mailbox_width;
++            snapshot_height = mailbox_height;
++            snapshot_sensor = source;
++            snapshot_valid = true;
++            unread = false;
++            taken++;
++        }
++    }
++    if (snapshot_valid) {
++        out->data = snapshot;
++        out->size = (size_t)snapshot_width * snapshot_height * 3 / 2;
++        out->width = snapshot_width;
++        out->height = snapshot_height;
++        out->sensor = snapshot_sensor;
++    }
++    pthread_mutex_unlock(&camera_lock);
++}
++
++void host_camera_select(int sensor)
++{
++    if (sensor != HOST_CAMERA_BACK && sensor != HOST_CAMERA_FRONT) {
++        return;
++    }
++    pthread_mutex_lock(&camera_lock);
++    active = sensor;
++    pthread_mutex_unlock(&camera_lock);
++}
++
++int host_camera_active(void)
++{
++    int sensor;
++
++    pthread_mutex_lock(&camera_lock);
++    sensor = active;
++    pthread_mutex_unlock(&camera_lock);
++    return sensor;
++}
++
++void host_camera_counts(uint64_t *pushed_out, uint64_t *taken_out, uint64_t *replaced_out,
++                        unsigned *width, unsigned *height)
++{
++    pthread_mutex_lock(&camera_lock);
++    if (pushed_out) {
++        *pushed_out = pushed;
++    }
++    if (taken_out) {
++        *taken_out = taken;
++    }
++    if (replaced_out) {
++        *replaced_out = replaced;
++    }
++    if (width) {
++        *width = snapshot_valid ? snapshot_width : 0;
++    }
++    if (height) {
++        *height = snapshot_valid ? snapshot_height : 0;
++    }
++    pthread_mutex_unlock(&camera_lock);
++}
++
++void host_camera_flush(void)
++{
++    pthread_mutex_lock(&camera_lock);
++    g_free(mailbox);
++    mailbox = NULL;
++    mailbox_size = 0;
++    mailbox_width = mailbox_height = 0;
++    mailbox_generation++;
++    unread = false;
++    pushed = taken = replaced = 0;
++    pthread_mutex_unlock(&camera_lock);
++}
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index 7b2b2f1ce7..cc29eb5cec 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -93,7 +93,7 @@ arm_common_ss.add(when: 'CONFIG_XEN', if_true: files(
+   'xen-pvh.c',
+ ))
+ 
+-arm_ss.add(when: 'CONFIG_IPAD1', if_true: files('ipad1.c', 's5l8930_dmc.c', 's5l8930_pmgr.c', 's5l8930_gpio.c', 's5l8930_iop.c', 's5l8930_iop_core.c', 's5l8930_sdio.c', 's5l8930_i2c.c', 's5l8930_display.c', 's5l8930_dart.c', 's5l8930_cdma.c', 's5l8930_bbspi.c', 's5l8930_h2fmi.c', 's5l8930_sha1.c', 's5l8930_ltc4099.c', 's5l8930_hdq.c', 's5l8930_i2s.c', 's5l8930_isp.c', 'host-mic.c', 's5l8940_isp.c', 'img_topaz.c', 'img_topaz_h264.c'))
++arm_ss.add(when: 'CONFIG_IPAD1', if_true: files('ipad1.c', 's5l8930_dmc.c', 's5l8930_pmgr.c', 's5l8930_gpio.c', 's5l8930_iop.c', 's5l8930_iop_core.c', 's5l8930_sdio.c', 's5l8930_i2c.c', 's5l8930_display.c', 's5l8930_dart.c', 's5l8930_cdma.c', 's5l8930_bbspi.c', 's5l8930_h2fmi.c', 's5l8930_sha1.c', 's5l8930_ltc4099.c', 's5l8930_hdq.c', 's5l8930_i2s.c', 's5l8930_isp.c', 'host-camera.c', 'host-mic.c', 's5l8940_isp.c', 'img_topaz.c', 'img_topaz_h264.c'))
+ arm_ss.add(when: 'CONFIG_IPAD1', if_true: files('s5l8920.c', 's5l8920_pmgr.c', 's5l8920_dart.c', 's5l8920_pwm.c', 's5l8920_vxd.c', 's5l8920_vxd_h264.c', 's5l8920_jpeg.c'))
+ arm_ss.add(when: 'CONFIG_IPAD1', if_true: files('s5l8950.c', 'cs42l65.c', 'cs35l19.c', 'it-sampler.c'))
+ # Synopsys DWC OTG device core, PHY register file and host TCP bridge: shared by the S5L8720 and S5L8930 machines.
+diff --git a/hw/arm/s5l8930_isp.c b/hw/arm/s5l8930_isp.c
+index 2b2e28f02d..1a86b1d86a 100644
+--- a/hw/arm/s5l8930_isp.c
++++ b/hw/arm/s5l8930_isp.c
+@@ -28,6 +28,8 @@
+ #include "migration/vmstate.h"
+ #include "system/address-spaces.h"
+ #include "qemu/bswap.h"
++#include "hw/arm/host-camera.h"
++#include "hw/arm/s5l8930-isp-camera.h"
+ 
+ #define ISP_CPU_SIZE    0x1000
+ #define ISP_SIZE        0xd6000
+@@ -72,6 +74,10 @@ struct S5L8930ISPState {
+     uint8_t strobe;                 /* the flagged frame's strobe capture count */
+     uint8_t *pic;                   /* one frame, host side */
+     size_t pic_size;
++    uint8_t *camera;                /* the phone's frame, copied out of its mailbox */
++    size_t camera_size;
++    unsigned camera_width, camera_height;
++    bool camera_frame;              /* the phone has a picture to draw */
+ 
+     FILE *trace;
+ };
+@@ -129,6 +135,13 @@ static void isp_command(S5L8930ISPState *s, uint8_t cat, uint8_t reg)
+         s->file[0x00][0x91] = s->file[0x00][0x00];      /* requested sensor mode -> current mode */
+         return;
+     }
++    if ((cat == 0x03 || cat == 0x04) && reg == 0x00) {
++        /* Sensor recognition: 03 is the back sensor (MIPI), 04 the front (SMIA). The picture itself
++         * does not depend on it -- the phone's newest frame serves whichever camera the guest is
++         * on, the same way a real sensor reports what is in front of it -- but it is the one place
++         * the guest says which camera that is, so the app can show it. */
++        host_camera_select(cat == 0x04 ? HOST_CAMERA_FRONT : HOST_CAMERA_BACK);
++    }
+     for (unsigned i = 0; i < ARRAY_SIZE(isp_commands); i++) {
+         if (isp_commands[i].cat == cat && isp_commands[i].reg == reg) {
+             s->file[cat][reg] = 0;
+@@ -287,6 +300,26 @@ static void isp_metadata(S5L8930ISPState *s, uint32_t va)
+     }
+ }
+ 
++/* The phone's picture, taken out of its mailbox once per ISP frame. */
++static void isp_camera_snapshot(S5L8930ISPState *s)
++{
++    HostCameraFrame frame;
++
++    host_camera_snapshot(&frame);
++    if (!frame.data) {
++        s->camera_frame = false;
++        return;
++    }
++    if (s->camera_size < frame.size) {
++        s->camera = g_realloc(s->camera, frame.size);
++        s->camera_size = frame.size;
++    }
++    memcpy(s->camera, frame.data, frame.size);
++    s->camera_width = frame.width;
++    s->camera_height = frame.height;
++    s->camera_frame = true;
++}
++
+ static void isp_frame(void *opaque)
+ {
+     S5L8930ISPState *s = opaque;
+@@ -300,16 +333,26 @@ static void isp_frame(void *opaque)
+     const uint8_t *m = &s->file[0x00][(s->frames & 1) ? 0xcf : 0xcb];
+     size_t need = (size_t)w * h * 2;
+ 
++    /* Taken before the checks below, so a frame the guest has not started to look at yet is
++     * waiting for it rather than dropped. */
++    isp_camera_snapshot(s);
+     if (!r[ISP_OUT_ENABLE / 4] || !y) {
+         return;     /* stopped: no buffer, no frame */
+     }
+     /* The size is mailbox bytes the guest wrote: no larger than a sensor (5 MP) makes. */
+-    if (w && h && w <= ISP_OUT_MAX && h <= ISP_OUT_MAX && y > 0x1000) {
++    if (w && h && w <= 4096 && h <= 4096 && !(w & 1) && !(h & 1) && y > 0x1000) {
+         if (need > s->pic_size) {
+             s->pic = g_realloc(s->pic, need);
+             s->pic_size = need;
+         }
+-        isp_pattern(s, w, h, nv12);
++        if (s->camera_frame) {
++            s5l8930_isp_camera_convert(s->camera, s->camera_width, s->camera_height, s->pic, w, h,
++                                       nv12);
++        } else {
++            /* Nothing from the phone: a host without a camera still shows a viewfinder, so a check
++             * boot and a desktop are not staring at an empty buffer. */
++            isp_pattern(s, w, h, nv12);
++        }
+         if (nv12) {
+             isp_dma_write(s, y, s->pic, (size_t)w * h);
+             if (c > 0x1000) {
+@@ -371,6 +414,7 @@ static void isp_init(Object *obj)
+     SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
+     const char *trace = getenv("IT_ISP_TRACE");
+ 
++    host_camera_attach();
+     s->isp = g_new0(uint32_t, ISP_SIZE / 4);
+     s->frame_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, isp_frame, s);
+     memory_region_init_io(&s->isp_mr, obj, &isp_ops, s, "s5l8930.isp", ISP_SIZE);
+@@ -397,6 +441,8 @@ static void isp_reset(DeviceState *dev)
+     timer_del(s->frame_timer);
+     s->frames = 0;
+     s->shutter = s->strobe = 0;
++    s->camera_frame = false;
++    host_camera_flush();
+ }
+ 
+ static const VMStateDescription isp_vmstate = {
+diff --git a/include/hw/arm/guest-services/gles.h b/include/hw/arm/guest-services/gles.h
+index 49c0ba798f..5a99ec8415 100644
+--- a/include/hw/arm/guest-services/gles.h
++++ b/include/hw/arm/guest-services/gles.h
+@@ -454,6 +454,16 @@ extern __thread int (*gles_guest_rw_hook)(vaddr va, void *buf, size_t len, bool
+ /* Guest memory through the host pointers in the vCPU's TLB, as its own loads and stores reach it. False, having
+  * possibly copied part, when a page needs the full path (not plain RAM in the TLB, unmapped, not permitted). */
+ bool guest_rw_ram(CPUState *cpu, uint64_t va, uint8_t *buf, size_t len, bool write);
++/* A guest range written row by row, as a present writes a frame: its pages resolved once, then each
++ * row copied through them. False, having stored nothing, when a page needs the full path. */
++typedef struct GlesGuestPages {
++    uint64_t first;             /* guest address of the first page */
++    size_t npages;
++    uint8_t **page;             /* host address of each page */
++} GlesGuestPages;
++bool gles_guest_pages_map(GlesGuestPages *pages, CPUState *cpu, uint64_t va, uint64_t end);
++void gles_guest_pages_write(const GlesGuestPages *pages, uint64_t va,
++                            const void *buf, size_t len);
+ bool gles_guest_fault_pending(void);
+ /* Host-only native draw sections: no guest memory accesses, GL reentry, or
+  * migration/reset callbacks. The guest executor remains serialized while the
+diff --git a/include/hw/arm/host-camera.h b/include/hw/arm/host-camera.h
+new file mode 100644
+index 0000000000..e21aa204ac
+--- /dev/null
++++ b/include/hw/arm/host-camera.h
+@@ -0,0 +1,78 @@
++/*
++ * The phone's camera, as the emulated device's camera sensor.
++ *
++ * The A4's camera ISP decides when a frame happens and where it goes; what it
++ * has never had is a picture. This is that picture: one mailbox the app fills
++ * with the phone's own frames and the ISP empties on its next frame.
++ *
++ * It is deliberately not a queue and not a sensor model. The guest drives one
++ * camera at a time and asks the ISP for frames whether or not anyone is
++ * looking, so what it needs is the newest picture, at whatever size the phone
++ * produced, and the ISP is the one that scales it to the mode the guest asked
++ * for. An old frame is worth nothing: a push over a frame nobody drew replaces
++ * it, which is why a slow guest costs a drop and never a delay.
++ *
++ * Nothing in here knows about QEMU or the ISP: it is a hand-off between threads
++ * (the app's camera thread writes, the emulator's vCPU thread reads), and the
++ * lock is held only for the copy.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef HW_ARM_HOST_CAMERA_H
++#define HW_ARM_HOST_CAMERA_H
++
++#include "qemu/osdep.h"
++
++/* Which of the phone's cameras a frame came from: the two the A4 boards carry. */
++#define HOST_CAMERA_BACK    0       /* MIPI, the one on the back */
++#define HOST_CAMERA_FRONT   1       /* SMIA, the one above the screen */
++
++/* One frame, as the ISP sees it: tightly packed NV12, valid until the next snapshot. */
++typedef struct HostCameraFrame {
++    const uint8_t *data;            /* NULL when there is nothing to draw */
++    size_t size;
++    unsigned width, height;
++    int sensor;                     /* which of the phone's cameras it came from */
++} HostCameraFrame;
++
++/*
++ * The ISP exists now. Until this is called a pushed frame is dropped: there is
++ * nothing that could ever draw it, and a host without a camera (a desktop, a
++ * check boot) must not appear to have one.
++ */
++void host_camera_attach(void);
++
++/*
++ * The app hands over one frame, NV12 (luma, then interleaved chroma, no
++ * padding), of width x height. The buffer is copied, so the caller keeps its
++ * own. `sensor` is only recorded, so the app can say which camera the picture
++ * came from. Returns 1 when accepted, 0 when no ISP is there to draw it, and -1
++ * for something that is not a frame: the app treats that as its own mistake,
++ * not as something to retry.
++ */
++int host_camera_write(int sensor, const void *nv12, unsigned width, unsigned height);
++
++/*
++ * Once per ISP frame, before drawing: copy the newest mailbox frame if the app
++ * has written one since the last call. `*out` describes it, or has a NULL data
++ * pointer when there is nothing to draw -- before the first write and after a
++ * flush, which is when the ISP's own test pattern shows.
++ */
++void host_camera_snapshot(HostCameraFrame *out);
++
++/* Which camera the guest's driver last named, for the app's own diagnosis. */
++void host_camera_select(int sensor);
++int host_camera_active(void);
++
++/*
++ * Counters for the app's diagnosis, cheap enough to read every half second:
++ * frames written, frames the ISP copied up to draw, frames replaced before
++ * anything drew them, and the size of the picture being held.
++ */
++void host_camera_counts(uint64_t *pushed, uint64_t *taken, uint64_t *replaced,
++                        unsigned *width, unsigned *height);
++
++/* Forget the held frame: the pattern resumes until the next write. */
++void host_camera_flush(void);
++
++#endif
+diff --git a/include/hw/arm/s5l8930-isp-camera.h b/include/hw/arm/s5l8930-isp-camera.h
+new file mode 100644
+index 0000000000..66acbca6d5
+--- /dev/null
++++ b/include/hw/arm/s5l8930-isp-camera.h
+@@ -0,0 +1,79 @@
++/*
++ * Pure conversion helpers for the A4 ISP's host-camera input path.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef HW_ARM_S5L8930_ISP_CAMERA_H
++#define HW_ARM_S5L8930_ISP_CAMERA_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++static inline unsigned s5l8930_isp_scale_nearest(unsigned source, unsigned destination,
++                                                  unsigned position)
++{
++    unsigned value = (unsigned)(((uint64_t)(2 * position + 1) * source) /
++                                (2 * destination));
++
++    return value < source ? value : source - 1;
++}
++
++/* Source and destination are tightly packed NV12 and packed Y0 Cb Y1 Cr
++ * ('yuvs') respectively. All dimensions are positive, even and <= 4096. */
++static inline void s5l8930_isp_camera_convert(const uint8_t *source,
++                                              unsigned source_width,
++                                              unsigned source_height,
++                                              uint8_t *destination,
++                                              unsigned width,
++                                              unsigned height,
++                                              bool nv12)
++{
++    const uint8_t *source_uv = source + (size_t)source_width * source_height;
++
++    if (nv12) {
++        for (unsigned y = 0; y < height; y++) {
++            unsigned sy = s5l8930_isp_scale_nearest(source_height, height, y);
++
++            for (unsigned x = 0; x < width; x++) {
++                unsigned sx = s5l8930_isp_scale_nearest(source_width, width, x);
++
++                destination[(size_t)y * width + x] = source[(size_t)sy * source_width + sx];
++            }
++        }
++        uint8_t *destination_uv = destination + (size_t)width * height;
++
++        for (unsigned y = 0; y < height / 2; y++) {
++            unsigned sy = s5l8930_isp_scale_nearest(source_height / 2, height / 2, y);
++
++            for (unsigned x = 0; x < width; x += 2) {
++                unsigned sx = 2 * s5l8930_isp_scale_nearest(source_width / 2, width / 2, x / 2);
++                size_t src = (size_t)sy * source_width + sx;
++                size_t dst = (size_t)y * width + x;
++
++                destination_uv[dst] = source_uv[src];
++                destination_uv[dst + 1] = source_uv[src + 1];
++            }
++        }
++    } else {
++        for (unsigned y = 0; y < height; y++) {
++            unsigned sy = s5l8930_isp_scale_nearest(source_height, height, y);
++            unsigned cy = s5l8930_isp_scale_nearest(source_height / 2, height, y);
++
++            for (unsigned x = 0; x < width; x += 2) {
++                unsigned sx0 = s5l8930_isp_scale_nearest(source_width, width, x);
++                unsigned sx1 = s5l8930_isp_scale_nearest(source_width, width, x + 1);
++                unsigned cx = 2 * s5l8930_isp_scale_nearest(source_width / 2, width / 2, x / 2);
++                size_t src_uv = (size_t)cy * source_width + cx;
++                size_t src_y = (size_t)sy * source_width;
++                size_t dst = ((size_t)y * width + x) * 2;
++
++                destination[dst] = source[src_y + sx0];
++                destination[dst + 1] = source_uv[src_uv];
++                destination[dst + 2] = source[src_y + sx1];
++                destination[dst + 3] = source_uv[src_uv + 1];
++            }
++        }
++    }
++}
++
++#endif
+diff --git a/target/arm/tcg/translate.c b/target/arm/tcg/translate.c
+index 32b0c2edab..8d6011788c 100644
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -5328,9 +5328,47 @@ static int ldst_block_words(DisasContext *s, int n, int j)
+     return n - j >= 4 ? 4 : n - j >= 2 ? 2 : 1;
+ }
+ 
+-static MemOp ldst_block_memop(int words)
++/*
++ * A misaligned LDM/STM faults on an ARM1176 whatever the guest's SCTLR.A says, and iOS's handler
++ * then performs the transfer itself, one word at a time. A CoreAudio converter whose output lands
++ * at 2 mod 4 pays ~420 us a call against 25 us aligned, and those calls run in front of most of
++ * the >30 ms gaps in Jetpack on the Poco (PERFORMANCE.md, "Hitches in Jetpack's title").
++ *
++ * With SCTLR.A clear -- iOS 3 through 6 never set it -- the bytes a split access produces are the
++ * bytes that handler writes, so let the softmmu do the transfer and keep the check for the pages
++ * that need it (MO_ALIGN_TLB_ONLY: Device memory). Android runs it by default; IT_LDM_UNALIGNED=off
++ * restores the fault for an A/B run, and a guest with SCTLR.A set keeps the fault either way.
++ */
++static int ldm_unaligned_enabled(void)
++{
++    static int enabled = -1;
++
++    if (enabled < 0) {
++        const char *v = getenv("IT_LDM_UNALIGNED");
++#ifdef __ANDROID__
++        const bool fallback = true;
++#else
++        const bool fallback = false;
++#endif
++        enabled = v ? !(!strcmp(v, "off") || !strcmp(v, "0")) : fallback;
++    }
++    return enabled;
++}
++
++static MemOp ldm_align(DisasContext *s)
++{
++    return ldm_unaligned_enabled() && !s->align_mem ? MO_ALIGN_TLB_ONLY : MO_ALIGN;
++}
++
++static MemOp ldm_pair_align(DisasContext *s)
++{
++    return ldm_unaligned_enabled() && !s->align_mem
++           ? (MO_ALIGN_4 | MO_ALIGN_TLB_ONLY) : MO_ALIGN_4;
++}
++
++static MemOp ldst_block_memop(DisasContext *s, int words)
+ {
+-    return (words == 4 ? MO_128 : MO_64) | MO_ALIGN_4 | MO_ATOM_IFALIGN_PAIR |
++    return (words == 4 ? MO_128 : MO_64) | ldm_pair_align(s) | MO_ATOM_IFALIGN_PAIR |
+            MO_SPLIT_UL | MO_LE;
+ }
+ 
+@@ -5392,9 +5430,9 @@ static bool op_stm(DisasContext *s, arg_ldst_block *a)
+         i--;
+ 
+         if (words == 1) {
+-            gen_aa32_st_i32(s, w[0], addr, mem_idx, MO_UL | MO_ALIGN);
++            gen_aa32_st_i32(s, w[0], addr, mem_idx, MO_UL | ldm_align(s));
+         } else {
+-            MemOp opc = ldst_block_memop(words);
++            MemOp opc = ldst_block_memop(s, words);
+             TCGv taddr = gen_aa32_addr(s, addr, opc);
+             TCGv_i64 lo = tcg_temp_new_i64();
+ 
+@@ -5497,9 +5535,9 @@ static bool do_ldm(DisasContext *s, arg_ldst_block *a)
+             w[k] = tcg_temp_new_i32();
+         }
+         if (words == 1) {
+-            gen_aa32_ld_i32(s, w[0], addr, mem_idx, MO_UL | MO_ALIGN);
++            gen_aa32_ld_i32(s, w[0], addr, mem_idx, MO_UL | ldm_align(s));
+         } else {
+-            MemOp opc = ldst_block_memop(words);
++            MemOp opc = ldst_block_memop(s, words);
+             TCGv taddr = gen_aa32_addr(s, addr, opc);
+             TCGv_i64 lo = tcg_temp_new_i64();
+ 
+diff --git a/tests/unit/meson.build b/tests/unit/meson.build
+index 5b4c82810a..563d98ccb7 100644
+--- a/tests/unit/meson.build
++++ b/tests/unit/meson.build
+@@ -9,6 +9,7 @@ tests = {
+   'check-qlist': [],
+   'check-qnull': [],
+   'check-qobject': [],
++  'test-s5l8930-isp-camera': [],
+   'check-qjson': [],
+   'check-qlit': [],
+   'test-error-report': [],
+diff --git a/tests/unit/test-s5l8930-isp-camera.c b/tests/unit/test-s5l8930-isp-camera.c
+new file mode 100644
+index 0000000000..f65917914e
+--- /dev/null
++++ b/tests/unit/test-s5l8930-isp-camera.c
+@@ -0,0 +1,51 @@
++/*
++ * Focused tests for the host-camera conversion helpers used by s5l8930_isp.c.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include <glib.h>
++#include "hw/arm/s5l8930-isp-camera.h"
++
++static void test_nv12_passthrough(void)
++{
++    const uint8_t input[] = { 16, 32, 48, 64, 128, 192 };
++    uint8_t output[sizeof(input)] = { 0 };
++
++    s5l8930_isp_camera_convert(input, 2, 2, output, 2, 2, true);
++    g_assert_cmpmem(output, sizeof(output), input, sizeof(input));
++}
++
++static void test_nv12_to_yuyv(void)
++{
++    const uint8_t input[] = { 16, 32, 48, 64, 128, 192 };
++    const uint8_t expected[] = { 16, 128, 32, 192, 48, 128, 64, 192 };
++    uint8_t output[sizeof(expected)] = { 0 };
++
++    s5l8930_isp_camera_convert(input, 2, 2, output, 2, 2, false);
++    g_assert_cmpmem(output, sizeof(output), expected, sizeof(expected));
++}
++
++static void test_scale_nearest(void)
++{
++    const uint8_t input[] = { 10, 20, 30, 40, 50, 60 };
++    const uint8_t expected[] = {
++        10, 10, 20, 20,
++        10, 10, 20, 20,
++        30, 30, 40, 40,
++        30, 30, 40, 40,
++        50, 60, 50, 60,
++        50, 60, 50, 60,
++    };
++    uint8_t output[sizeof(expected)] = { 0 };
++
++    s5l8930_isp_camera_convert(input, 2, 2, output, 4, 4, true);
++    g_assert_cmpmem(output, sizeof(output), expected, sizeof(expected));
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/s5l8930-isp-camera/nv12-passthrough", test_nv12_passthrough);
++    g_test_add_func("/s5l8930-isp-camera/nv12-to-yuyv", test_nv12_to_yuyv);
++    g_test_add_func("/s5l8930-isp-camera/scale-nearest", test_scale_nearest);
++    return g_test_run();
++}
+diff --git a/util/oslib-posix.c b/util/oslib-posix.c
+index 5d17cf533d..e57af2955c 100644
+--- a/util/oslib-posix.c
++++ b/util/oslib-posix.c
+@@ -238,6 +238,21 @@ void *qemu_anon_ram_alloc(size_t size, uint64_t *alignment, bool shared,
+         *alignment = align;
+     }
+ 
++    /*
++     * The guest's RAM is the data side of nearly every translated access, and a 128 MiB guest is
++     * 32K host pages: the translated code's loads and stores then spend dTLB misses on memory the
++     * guest touches in every block. Ask the kernel to back the region with huge pages -- where
++     * transparent huge pages are unavailable, or the kernel only collapses on request, this is a
++     * no-op. Framebuffers and the command FIFO are not on this path.
++     */
++    if (size >= 2 * MiB) {
++        const char *huge = getenv("LT_RAM_HUGEPAGE");
++
++        if (!(huge && (!strcmp(huge, "off") || !strcmp(huge, "0")))) {
++            qemu_madvise(ptr, size, QEMU_MADV_HUGEPAGE);
++        }
++    }
++
+     trace_qemu_anon_ram_alloc(size, ptr);
+     return ptr;
+ }

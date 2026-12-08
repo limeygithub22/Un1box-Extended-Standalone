@@ -103,4 +103,3 @@ index 35e6b1e..faacefd 100644
  }
  
  static void n78_instance_init(Object *obj)
-

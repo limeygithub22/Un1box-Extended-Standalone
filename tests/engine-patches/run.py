@@ -23,8 +23,8 @@ def main():
                         ('jailbreak-apk.yml', 1)]:
         text = (workflows / name).read_text()
         assert text.count(PIN) == count, f'{name}: inconsistent engine pin'
-        assert not re.search(r"(?:default: perf\\b|\\|\\| 'perf')", text), name
-    assert '+serial 49\\n' in PATCHES[0].read_text()
+        assert not re.search(r"(?:default: perf\b|\|\| 'perf')", text), name
+    assert '+serial 49\n' in PATCHES[0].read_text()
     print('workflow defaults and guest serial agree')
     if args.engine:
         with tempfile.TemporaryDirectory() as temp:

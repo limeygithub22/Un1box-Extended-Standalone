@@ -48,4 +48,3 @@ index 95d0112a2c..652f472fd5 100644
              Error *err = NULL;
              if (o) {
                  netdev_add(o, &err);
-

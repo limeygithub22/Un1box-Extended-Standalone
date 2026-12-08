@@ -1,1 +1,276 @@
-PLACEHOLDER
+diff --git a/hw/arm/s5l8940_iop.c b/hw/arm/s5l8940_iop.c
+index 8e02b45..32552d5 100644
+--- a/hw/arm/s5l8940_iop.c
++++ b/hw/arm/s5l8940_iop.c
+@@ -127,6 +127,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8940IOPState, S5L8940_IOP)
+ #define PPN_LBA_BYTES       0x1000      /* DT logical-page-size */
+ #define PPN_LBA_SPAN        0x1010      /* a logical page and its meta-per-logical-page */
+ #define PPN_LBAS_PER_PAGE   4
++/* The package the store holds: a chip enable on each of two buses, n94nand's blank media. */
++#define PPN_STORE_BUSES     2
++#define PPN_STORE_CES       1
++#define PPN_STORE_CHIPS     (PPN_STORE_BUSES * PPN_STORE_CES)
+ 
+ struct S5L8940IOPState {
+     SysBusDevice parent_obj;
+@@ -139,19 +143,25 @@ struct S5L8940IOPState {
+     uint32_t idx[IOP_ENDPOINTS];
+     uint64_t ops[0x20], pages;  /* IOP_TRACE statistics */
+     char *nand_path;            /* nand=: a directory for the page store, else it is in memory */
+-    int fd[2];                  /* the store's files: STORE_PAGES, STORE_BOOT */
+-    GHashTable *mem[2];         /* the in-memory store: index -> record */
++    int fd[PPN_STORE_CHIPS][2]; /* the stores' files: a chip's STORE_PAGES and STORE_BOOT */
++    GHashTable *mem[PPN_STORE_CHIPS][2]; /* the in-memory stores: a chip's index -> record */
+ };
+ 
+ /*
+- * The page store: per CE (one here), the main array by row, PPN_PAGE_BYTES + PPN_META_BYTES a
+- * record, and the boot pages by page, PPN_BOOT_BYTES. With nand=DIR they are the sparse files
+- * DIR/ce0.pages and DIR/ce0.boot, kept inverted (XOR 0xff) so a hole reads erased; otherwise
+- * records live in memory for this run only.
++ * The page store: one per chip enable, the main array by row, PPN_PAGE_BYTES + PPN_META_BYTES a
++ * record, and the boot pages by page, PPN_BOOT_BYTES. This package has a chip on each of its two
++ * buses, as the store step's media writes them (bus0-ce0.pages and bus1-ce0.pages); a store is
++ * that chip's file, kept inverted (XOR 0xff) so a hole reads erased. With no nand=DIR the records
++ * live in memory for this run only.
+  */
+ enum { STORE_PAGES, STORE_BOOT };
+ static const unsigned store_rec[2] = { PPN_PAGE_BYTES + PPN_META_BYTES, PPN_BOOT_BYTES };
+-static const char *const store_name[2] = { "bus0-ce0.pages", "bus0-ce0.boot" };
++
++static void store_name(char *buf, size_t size, int chip, int kind)
++{
++    snprintf(buf, size, "bus%d-ce%d.%s", chip / PPN_STORE_CES, chip % PPN_STORE_CES,
++             kind == STORE_PAGES ? "pages" : "boot");
++}
+ 
+ /* IOP_TRACE=1: log the IOP's commands, the multi-page I/O only when a page fails; 2: all of it. */
+ static int iop_trace(void)
+@@ -289,13 +299,13 @@ static void fmi_controller_info(S5L8940IOPState *s, hwaddr cmd)
+ 
+ /* A boot page: {ce u16 +0x18, page +0x1c, buffer +0x20, corrections +0x24}, 0x600 bytes (0x83b4). */
+ /* Read record idx of a store; false when it is erased (all 0xff). */
+-static bool store_read(S5L8940IOPState *s, int kind, uint32_t idx, uint8_t *buf)
++static bool store_read(S5L8940IOPState *s, int chip, int kind, uint32_t idx, uint8_t *buf)
+ {
+     unsigned len = store_rec[kind];
+     bool erased = true;
+ 
+-    if (s->fd[kind] >= 0) {
+-        ssize_t n = pread(s->fd[kind], buf, len, (off_t)idx * len);
++    if (s->fd[chip][kind] >= 0) {
++        ssize_t n = pread(s->fd[chip][kind], buf, len, (off_t)idx * len);
+ 
+         memset(buf + MAX(n, 0), 0, len - MAX(n, 0));
+         for (unsigned i = 0; i < len; i++) {
+@@ -303,7 +313,7 @@ static bool store_read(S5L8940IOPState *s, int kind, uint32_t idx, uint8_t *buf)
+         }
+     } else {
+         uint64_t key = idx;
+-        uint8_t *rec = g_hash_table_lookup(s->mem[kind], &key);
++        uint8_t *rec = g_hash_table_lookup(s->mem[chip][kind], &key);
+ 
+         if (rec) {
+             memcpy(buf, rec, len);
+@@ -318,11 +328,11 @@ static bool store_read(S5L8940IOPState *s, int kind, uint32_t idx, uint8_t *buf)
+ }
+ 
+ /* Program record idx (NULL: erase it). */
+-static void store_write(S5L8940IOPState *s, int kind, uint32_t idx, const uint8_t *data)
++static void store_write(S5L8940IOPState *s, int chip, int kind, uint32_t idx, const uint8_t *data)
+ {
+     unsigned len = store_rec[kind];
+ 
+-    if (s->fd[kind] >= 0) {
++    if (s->fd[chip][kind] >= 0) {
+         g_autofree uint8_t *inv = g_malloc0(len);
+ 
+         if (data) {
+@@ -330,18 +340,21 @@ static void store_write(S5L8940IOPState *s, int kind, uint32_t idx, const uint8_
+                 inv[i] = data[i] ^ 0xff;
+             }
+         }
+-        if (pwrite(s->fd[kind], inv, len, (off_t)idx * len) != len) {
+-            error_report("s5l8940.iop: cannot write %s: %s", store_name[kind], strerror(errno));
++        if (pwrite(s->fd[chip][kind], inv, len, (off_t)idx * len) != len) {
++            char name[32];
++
++            store_name(name, sizeof(name), chip, kind);
++            error_report("s5l8940.iop: cannot write %s: %s", name, strerror(errno));
+         }
+     } else if (data) {
+         uint64_t *key = g_new(uint64_t, 1);
+ 
+         *key = idx;
+-        g_hash_table_replace(s->mem[kind], key, g_memdup2(data, len));
++        g_hash_table_replace(s->mem[chip][kind], key, g_memdup2(data, len));
+     } else {
+         uint64_t key = idx;
+ 
+-        g_hash_table_remove(s->mem[kind], &key);
++        g_hash_table_remove(s->mem[chip][kind], &key);
+     }
+ }
+ 
+@@ -350,28 +363,28 @@ static void store_write(S5L8940IOPState *s, int kind, uint32_t idx, const uint8_
+  * punched out of the sparse file (reads as erased) rather than written with a megabyte of zeros:
+  * the FTL's format erases every block of the device.
+  */
+-static void store_erase_block(S5L8940IOPState *s, uint32_t row)
++static void store_erase_block(S5L8940IOPState *s, int chip, uint32_t row)
+ {
+     uint32_t first = row & ~(PPN_PAGES_PER_BLOCK - 1);
+ 
+ #ifdef F_PUNCHHOLE
+-    if (s->fd[STORE_PAGES] >= 0) {
++    if (s->fd[chip][STORE_PAGES] >= 0) {
+         struct fpunchhole hole = {
+             .fp_offset = (off_t)first * store_rec[STORE_PAGES],
+             .fp_length = (off_t)PPN_PAGES_PER_BLOCK * store_rec[STORE_PAGES],
+         };
+         struct stat st;
+ 
+-        if (fstat(s->fd[STORE_PAGES], &st) == 0 && hole.fp_offset >= st.st_size) {
++        if (fstat(s->fd[chip][STORE_PAGES], &st) == 0 && hole.fp_offset >= st.st_size) {
+             return;                                 /* past the file's end: never written */
+         }
+-        if (fcntl(s->fd[STORE_PAGES], F_PUNCHHOLE, &hole) == 0) {
++        if (fcntl(s->fd[chip][STORE_PAGES], F_PUNCHHOLE, &hole) == 0) {
+             return;
+         }
+     }
+ #endif
+     for (uint32_t p = 0; p < PPN_PAGES_PER_BLOCK; p++) {
+-        store_write(s, STORE_PAGES, first + p, NULL);
++        store_write(s, chip, STORE_PAGES, first + p, NULL);
+     }
+ }
+ 
+@@ -469,13 +482,41 @@ static void n94_boot_ptab(uint8_t *page)
+     memcpy(page, tbl, PPN_BOOT_BYTES);
+ }
+ 
++/*
++ * The chip a command names. A PPN command's entries carry a CE index into the command's
++ * virtual-to-physical map (+0xe + 6k); a CE number of 8 or more counts across the buses, as the
++ * DT's ce-bitmap numbers them (bit 8b + n is bus b's CE n), and a CE past its bus's last one names
++ * the package's next chip. A command that names no store on the media goes to the first chip.
++ */
++static int ppn_chip(hwaddr pc, hwaddr cmd, uint32_t ce_idx)
++{
++    uint32_t bus = ld32(cmd + FMI_BUS);
++    uint32_t ce = ce_idx;
++
++    if (pc && ce_idx < 3) {
++        ce = ld16(pc + PPN_CMD_CE(ce_idx));         /* the command's virtual-to-physical map */
++    }
++    if (ce >= 8) {
++        bus = ce / 8;
++        ce %= 8;
++    }
++    if (bus < PPN_STORE_BUSES && ce < PPN_STORE_CES) {
++        return bus * PPN_STORE_CES + ce;
++    }
++    if (bus == 0 && ce < PPN_STORE_CHIPS) {
++        return ce;                                  /* the next chip's CE, as the DT counts them */
++    }
++    IOP_LOG("ppn: bus %u ce %u is not a store of the media\n", bus, ce);
++    return 0;
++}
++
+ /* A boot page: {ce u16 +0x18, page +0x1c, buffer +0x20, corrections +0x24}, 0x600 bytes (0x83b4). */
+ static void fmi_read_bootpage(S5L8940IOPState *s, hwaddr cmd)
+ {
+     uint32_t ce = ld16(cmd + 0x18);
+     uint32_t idx = ld32(cmd + 0x1c);
+     uint8_t page[PPN_BOOT_BYTES];
+-    bool programmed = store_read(s, STORE_BOOT, idx, page);
++    bool programmed = store_read(s, ppn_chip(0, cmd, ce), STORE_BOOT, idx, page);
+ 
+     if (!programmed && idx < 2) {
+         n94_boot_ptab(page);
+@@ -492,7 +533,7 @@ static void fmi_write_bootpage(S5L8940IOPState *s, hwaddr cmd)
+ 
+     address_space_read(&address_space_memory, iop_pa(s, ld32(cmd + 0x20)), MEMTXATTRS_UNSPECIFIED,
+                        page, PPN_BOOT_BYTES);
+-    store_write(s, STORE_BOOT, ld32(cmd + 0x1c), page);
++    store_write(s, ppn_chip(0, cmd, ld16(cmd + 0x18)), STORE_BOOT, ld32(cmd + 0x1c), page);
+     st32(cmd + FMI_STATUS, FMI_STATUS_OK);
+ }
+ 
+@@ -502,7 +543,7 @@ static void fmi_erase_single(S5L8940IOPState *s, hwaddr cmd)
+     uint32_t row = ld32(cmd + 0x1c) & ~PPN_SLC_BIT;
+ 
+     if (ppn_row_ok(row)) {
+-        store_erase_block(s, row);
++        store_erase_block(s, ppn_chip(0, cmd, ld16(cmd + FMI_CE)), row);
+     }
+     st32(cmd + FMI_STATUS, FMI_STATUS_OK);
+ }
+@@ -599,6 +640,7 @@ static void fmi_ppn_multi(S5L8940IOPState *s, hwaddr cmd, uint32_t op)
+     for (uint32_t i = 0; i < count; i++) {
+         hwaddr e = pc + PPN_CMD_ENTRY(i);
+         uint32_t row = ld32(e + PPN_ENTRY_ROW) & ~PPN_SLC_BIT;
++        int chip = ppn_chip(pc, cmd, ld8(e + PPN_ENTRY_CE_IDX));
+         uint32_t len = ld16(e + PPN_ENTRY_LEN), col = ld16(e + PPN_ENTRY_COL);
+         uint32_t first = len ? MIN(col / PPN_LBA_SPAN, PPN_LBAS_PER_PAGE - 1) : 0;
+         uint32_t n = len ? MIN(MAX(len / PPN_LBA_SPAN, 1), PPN_LBAS_PER_PAGE - first) : PPN_LBAS_PER_PAGE;
+@@ -608,10 +650,10 @@ static void fmi_ppn_multi(S5L8940IOPState *s, hwaddr cmd, uint32_t op)
+             IOP_LOG("ppn op 0x%x: page %u row 0x%x outside the device\n", op, i, row);
+             status = PPN_STATUS_READY | PPN_STATUS_FAIL;
+         } else if (op == FMI_OP_ERASE_MULTIPLE) {
+-            store_erase_block(s, row);
++            store_erase_block(s, chip, row);
+             status = PPN_STATUS_READY;
+         } else if (op == FMI_OP_READ_MULTIPLE) {
+-            if (!store_read(s, STORE_PAGES, row, rec)) {
++            if (!store_read(s, chip, STORE_PAGES, row, rec)) {
+                 status = PPN_STATUS_READY | PPN_STATUS_CLEAN;
+             }
+             for (uint32_t k = first; k < first + n; k++) {
+@@ -624,7 +666,7 @@ static void fmi_ppn_multi(S5L8940IOPState *s, hwaddr cmd, uint32_t op)
+                 sgl_copy(&data, rec + k * PPN_LBA_SPAN, data_lba, false);
+                 sgl_copy(&meta, rec + k * PPN_LBA_SPAN + PPN_LBA_BYTES, meta_lba, false);
+             }
+-            store_write(s, STORE_PAGES, row, rec);
++            store_write(s, chip, STORE_PAGES, row, rec);
+         }
+         st8(e + PPN_ENTRY_STATUS, status);
+         all |= status;
+@@ -809,18 +851,25 @@ static void iop_realize(DeviceState *dev, Error **errp)
+         error_setg(errp, "s5l8940.iop: aic link not set");
+         return;
+     }
+-    for (int k = 0; k < 2; k++) {
+-        s->fd[k] = -1;
+-        s->mem[k] = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, g_free);
++    for (int chip = 0; chip < PPN_STORE_CHIPS; chip++) {
++        for (int k = 0; k < 2; k++) {
++            s->fd[chip][k] = -1;
++            s->mem[chip][k] = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, g_free);
++        }
+     }
+-    for (int k = 0; k < 2; k++) {
+-        if (s->nand_path) {
+-            g_autofree char *path = g_build_filename(s->nand_path, store_name[k], NULL);
+-
+-            if (g_mkdir_with_parents(s->nand_path, 0755) < 0 ||
+-                (s->fd[k] = qemu_open_old(path, O_RDWR | O_CREAT, 0644)) < 0) {
+-                error_setg_errno(errp, errno, "s5l8940.iop: cannot open %s", path);
+-                return;
++    for (int chip = 0; chip < PPN_STORE_CHIPS; chip++) {
++        for (int k = 0; k < 2; k++) {
++            if (s->nand_path) {
++                char name[32];
++                g_autofree char *path;
++
++                store_name(name, sizeof(name), chip, k);
++                path = g_build_filename(s->nand_path, name, NULL);
++                if (g_mkdir_with_parents(s->nand_path, 0755) < 0 ||
++                    (s->fd[chip][k] = qemu_open_old(path, O_RDWR | O_CREAT, 0644)) < 0) {
++                    error_setg_errno(errp, errno, "s5l8940.iop: cannot open %s", path);
++                    return;
++                }
+             }
+         }
+     }

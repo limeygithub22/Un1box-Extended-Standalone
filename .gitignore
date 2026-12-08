@@ -1,0 +1,40 @@
+.DS_Store
+xcuserdata/
+
+.build/
+dist/
+build-package/
+__pycache__/
+*.pyc
+
+tools/activation/build/
+
+build/
+docs/matrix-results.json.lock
+
+# Working notes and generated reports stay local; the user docs below are tracked
+docs/*
+!docs/ASSETS.md
+!docs/PERFORMANCE.md
+!docs/STORAGE.md
+!docs/TODO.md
+!docs/GUEST-BENCHMARKS.md
+!docs/GAME-BENCHMARKS.md
+!docs/BUILDING.md
+!docs/PROFILING.md
+!docs/COMPATIBILITY.md
+!docs/LOGS.md
+!docs/TRANSLATION.md
+scripts/build.env
+*.profraw
+
+# Rust build output
+/target/
+.build-*/
+
+# The engine checkout the self-checks run against, cloned in beside the app or linked to it
+# (no trailing slash: the linked form is a symlink, which that form would not match)
+/qemu-ios
+
+# The pinned jailbreak archives the self-check compares against (fetched by the workflow; never tracked)
+/tests/jailbreak/archives/

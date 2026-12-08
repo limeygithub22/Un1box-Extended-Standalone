@@ -1,0 +1,860 @@
+From f192af17f569ba29ed42be755e41f6ecfbe253cd Mon Sep 17 00:00:00 2001
+From: Un1box <ci@un1box>
+Date: Fri, 27 Nov 2026 09:36:00 +0000
+Subject: [PATCH] engine: GLES draw-pool/VAO/VBO-span/NEON/present fast paths
+
+---
+ hw/arm/gles-host.c | 534 +++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 467 insertions(+), 67 deletions(-)
+
+diff --git a/hw/arm/gles-host.c b/hw/arm/gles-host.c
+index 746482a036..c4df980272 100644
+--- a/hw/arm/gles-host.c
++++ b/hw/arm/gles-host.c
+@@ -48,6 +48,9 @@ extern bool it_profile_on;
+ #include "exec/tb-flush.h"
+ #include "tcg/tcg.h"
+ #include "qemu/units.h"
++#if defined(__aarch64__)
++#include <arm_neon.h>       /* gles_frame_row, gles_widen_fixed_or_byte, gles_index_bounds */
++#endif
+ #include "qemu/error-report.h"
+ #include "hw/core/sysbus.h"
+ #include "hw/arm/ipod_touch_2g.h"
+@@ -417,6 +420,7 @@ typedef struct {
+     /* An open glMapBuffer: the guest memory the shim gave it, its length and access. Zero map_va: unmapped. */
+     uint32_t map_va, map_size, map_access, map_offset;
+     bool map_range;
++    uint64_t generation;
+ } GLESBuffer;
+ 
+ typedef struct {
+@@ -439,9 +443,13 @@ typedef struct {
+      * own copy while glDrawArrays runs. */
+     uint8_t *buf;
+     size_t buf_size;
+-    /* Second scratch, used only to widen GL_FIXED to float. */
++    /* Second scratch, used only to widen GL_FIXED / GL_BYTE to float (fbuf_size in bytes). */
+     float *fbuf;
+     size_t fbuf_size;
++    const GLESBuffer *fbuf_vbo;
++    uint64_t fbuf_vbo_gen;
++    size_t fbuf_off;
++    uint32_t fbuf_verts, fbuf_stride, fbuf_comps, fbuf_type;
+ 
+     /* Which client-state enum turns this array on, e.g. GL_VERTEX_ARRAY. */
+     GLenum client_state;
+@@ -449,7 +457,7 @@ typedef struct {
+     /* Actual host state, separate from the guest's pointer/enable state.
+      * Scratch contents are refreshed every draw even when its address stays
+      * the same. These fields belong to this array's host context. */
+-    bool host_enabled, host_pointer_valid;
++    bool host_enabled, host_pointer_valid, host_normalized;
+     uint32_t host_size, host_stride;
+     GLenum host_type;
+     const void *host_pointer;
+@@ -1986,6 +1994,79 @@ static void gles_array_enable(GLESArray *a, bool enabled)
+     }
+ }
+ 
++static void gles_es2_attr_enable(unsigned index, GLESArray *a, bool enabled)
++{
++    if (!gles_array_cache || a->host_enabled != enabled) {
++        if (enabled) {
++            glEnableVertexAttribArray(index);
++        } else {
++            glDisableVertexAttribArray(index);
++        }
++        a->host_enabled = enabled;
++        if (gles_prof) gh.array_enables++;
++    }
++}
++
++static bool gles_widen_fixed_or_byte(GLESArray *a, const uint8_t *base,
++                                     size_t vbo_off, uint32_t count,
++                                     uint32_t stride, GLenum type,
++                                     const char *who)
++{
++    size_t n = (size_t)count * a->size;
++
++    if (a->vbo && a->fbuf_vbo == a->vbo &&
++        a->fbuf_vbo_gen == a->vbo->generation && a->fbuf_off == vbo_off &&
++        a->fbuf_verts == count && a->fbuf_stride == stride &&
++        a->fbuf_comps == a->size && a->fbuf_type == type &&
++        n * sizeof(float) <= a->fbuf_size) {
++        return true;
++    }
++    if (!gles_scratch(&a->fbuf, &a->fbuf_size, n * sizeof(float), who)) {
++        return false;
++    }
++    if (type == GLES_FIXED && stride == a->size * 4) {
++        size_t i = 0;
++#if defined(__aarch64__) && defined(__ARM_NEON)
++        for (; i + 4 <= n; i += 4) {
++            int32x4_t raw = vld1q_s32((const int32_t *)(base + i * 4));
++            vst1q_f32(&a->fbuf[i], vcvtq_n_f32_s32(raw, 16));
++        }
++#endif
++        for (; i < n; i++) {
++            a->fbuf[i] = (float)ldl_le_p(base + i * 4) * (1.0f / 65536.0f);
++        }
++    } else if (type == GLES_FIXED) {
++        for (uint32_t row = 0; row < count; row++) {
++            const uint8_t *src = base + (size_t)stride * row;
++            for (uint32_t c = 0; c < a->size; c++) {
++                a->fbuf[(size_t)row * a->size + c] =
++                    (float)ldl_le_p(src + c * 4) * (1.0f / 65536.0f);
++            }
++        }
++    } else {
++        for (uint32_t row = 0; row < count; row++) {
++            const uint8_t *src = base + (size_t)stride * row;
++            for (uint32_t c = 0; c < a->size; c++) {
++                /* GL_BYTE positions are used unscaled, not normalized. */
++                a->fbuf[(size_t)row * a->size + c] =
++                    (float)((const int8_t *)src)[c];
++            }
++        }
++    }
++    if (a->vbo) {
++        a->fbuf_vbo = a->vbo;
++        a->fbuf_vbo_gen = a->vbo->generation;
++        a->fbuf_off = vbo_off;
++        a->fbuf_verts = count;
++        a->fbuf_stride = stride;
++        a->fbuf_comps = a->size;
++        a->fbuf_type = type;
++    } else {
++        a->fbuf_vbo = NULL;
++    }
++    return true;
++}
++
+ /*
+  * One fetch per draw can serve the arrays that live inside it.
+  *
+@@ -2070,6 +2151,90 @@ static void gles_draw_pool_record(uint64_t va, size_t bytes, uint8_t *host)
+     }
+ }
+ 
++static void gles_interleaved_consider(const GLESArray *b, uint32_t ptr,
++                                      uint32_t stride, uint32_t first,
++                                      uint32_t count, uint64_t *span_lo,
++                                      uint64_t *span_hi)
++{
++    uint32_t b_esz, b_stride, lo_ptr, hi_ptr;
++    uint64_t b_want, b_end;
++
++    if (!b->enabled || b->vbo || !b->ptr || !count) {
++        return;
++    }
++    b_esz = gles_type_size(b->type) * b->size;
++    if (!b_esz) {
++        return;
++    }
++    b_stride = b->stride ? b->stride : b_esz;
++    if (b_stride != stride) {
++        return;
++    }
++    lo_ptr = MIN(ptr, b->ptr);
++    hi_ptr = MAX(ptr, b->ptr);
++    if (hi_ptr - lo_ptr >= stride) {
++        return;
++    }
++    if (!gles_array_range(b->ptr, stride, b_esz, first, count,
++                          UINT64_C(1) << 32, &b_want, &b_end)) {
++        return;
++    }
++    b_end += b_want;
++    if (b_want < *span_lo) {
++        *span_lo = b_want;
++    }
++    if (b_end > *span_hi) {
++        *span_hi = b_end;
++    }
++}
++
++/*
++ * Expand [want, want + need) to the convex hull of enabled client arrays in
++ * this draw that share `stride` and start within `stride` bytes of `a->ptr`.
++ * Without this, `pos` at offset 0 stops at `stride * (count - 1) + pos_esz`,
++ * leaving the last vertex's `uv`/`color` bytes outside the fetched range so
++ * later interleaved attributes miss the pool on every draw.
++ */
++static void gles_interleaved_span(const GLESArray *a, uint32_t stride,
++                                  uint32_t first, uint32_t count,
++                                  uint64_t want, size_t need, bool es2,
++                                  uint64_t *span_lo, size_t *span_len)
++{
++    uint64_t lo = want, hi = want + need;
++
++    if (!gles_draw_pool_on()) {
++        *span_lo = want;
++        *span_len = need;
++        return;
++    }
++    if (es2) {
++        for (unsigned j = 0; j < GLES_MAX_ATTRIBS; j++) {
++            gles_interleaved_consider(&gh.attr[j], a->ptr, stride, first,
++                                      count, &lo, &hi);
++        }
++    } else {
++        const GLESArray *fixed[] = {
++            &gh.vertex, &gh.color, &gh.normal, &gh.pointsize,
++            &gh.weight, &gh.matrix_index
++        };
++        for (unsigned j = 0; j < ARRAY_SIZE(fixed); j++) {
++            gles_interleaved_consider(fixed[j], a->ptr, stride, first,
++                                      count, &lo, &hi);
++        }
++        for (unsigned j = 0; j < GLES_MAX_TEXUNITS; j++) {
++            gles_interleaved_consider(&gh.texcoord[j], a->ptr, stride, first,
++                                      count, &lo, &hi);
++        }
++    }
++    if (hi - lo > GLES_DRAW_POOL_BYTES) {
++        *span_lo = want;
++        *span_len = need;
++        return;
++    }
++    *span_lo = lo;
++    *span_len = (size_t)(hi - lo);
++}
++
+ static int64_t gles_reject(GLenum error);
+ static void gles_buffer_bind(GLESBuffer **slot, GLESBuffer *b);
+ 
+@@ -2157,9 +2322,16 @@ static const uint8_t *gles_array_bytes(CPUState *cpu, GLESArray *a, uint32_t fir
+         if (pooled) {
+             base = pooled;
+         } else {
+-            uint8_t *dst = gles_draw_pool_take(need);
++            uint64_t fetch_va = want;
++            size_t fetch_len = need;
++            uint8_t *dst;
+ 
++            gles_interleaved_span(a, stride, first, count, want, need, false,
++                                  &fetch_va, &fetch_len);
++            dst = gles_draw_pool_take(fetch_len);
+             if (!dst) {
++                fetch_va = want;
++                fetch_len = need;
+                 if (!gles_scratch(&a->buf, &a->buf_size, need, "array")) {
+                     gles_debug_mark();
+                     return NULL;
+@@ -2168,21 +2340,21 @@ static const uint8_t *gles_array_bytes(CPUState *cpu, GLESArray *a, uint32_t fir
+             }
+             {
+                 uint64_t t0 = gles_t();
+-                int rc = gles_guest_rw(cpu, want, dst, need, 0);
++                int rc = gles_guest_rw(cpu, fetch_va, dst, fetch_len, 0);
+                 gh.t_fetch += gles_t() - t0;
+                 if (rc != 0) {
+                     if (!gles_guest_fault_pending() &&  /* else it is reissued */
+                         gles_refuse("guest-read:array")) {
+-                        fprintf(stderr, "[gles] failed to read %" PRIu64 " bytes of array data "
+-                                "at guest 0x%08x\n", need, a->ptr);
++                        fprintf(stderr, "[gles] failed to read %zu bytes of array data "
++                                "at guest 0x%08x\n", fetch_len, a->ptr);
+                     }
+                     return NULL;
+                 }
+             }
+             if (dst != a->buf) {
+-                gles_draw_pool_record(want, need, dst);
++                gles_draw_pool_record(fetch_va, fetch_len, dst);
+             }
+-            base = dst;
++            base = dst + (want - fetch_va);
+         }
+     }
+     *stride_out = stride;
+@@ -2205,24 +2377,11 @@ static bool gles_bind_array(CPUState *cpu, GLESArray *a, uint32_t first,
+ 
+     /* Convert the types the host would refuse. See gles_needs_widen. */
+     if (gles_needs_widen(a->client_state, type)) {
+-        uint32_t i, c;
++        size_t vbo_off = a->vbo ? (size_t)(base - a->vbo->data) : 0;
+ 
+-        if (!gles_scratch(&a->fbuf, &a->fbuf_size, (size_t)count * a->size * sizeof(float), "array")) {
++        if (!gles_widen_fixed_or_byte(a, base, vbo_off, count, stride, type, "array")) {
+             return false;
+         }
+-        for (i = 0; i < count; i++) {
+-            const uint8_t *row = base + (size_t)stride * i;
+-            for (c = 0; c < a->size; c++) {
+-                float v;
+-                if (type == GLES_FIXED) {
+-                    v = (float)((const int32_t *)row)[c] / 65536.0f;
+-                } else {
+-                    /* GL_BYTE positions are used unscaled, not normalized. */
+-                    v = (float)((const int8_t *)row)[c];
+-                }
+-                a->fbuf[(size_t)i * a->size + c] = v;
+-            }
+-        }
+         data = a->fbuf;
+         type = GL_FLOAT;
+         stride = 0;   /* the converted copy is tightly packed */
+@@ -4397,10 +4556,36 @@ static const uint8_t *gles_frame_lock(size_t *stride)
+     if (!gh.iosurface) {
+         return NULL;
+     }
+-    glFlush();
++#ifdef GLES_HOST_AHB
++    /* The AHardwareBuffer lock submits the frame itself -- the native fence after a flush, or a
++     * glFinish -- so flushing here as well submitted it twice. */
++    if (!gh.ahb.buffer)
++#endif
++    {
++        glFlush();
++    }
+     return gles_platform_frame_lock(stride);
+ }
+ 
++/*
++ * glReadPixels is the sync point for the pixels it reads: the driver has the drawable's rendering
++ * finished before it returns them, per read rather than per queue. The glFinish this path took
++ * first therefore drained every queue in the context for nothing -- the double wait the
++ * AHardwareBuffer path was added to remove (see gles_ahb_lock). Kept as a switch for a driver that
++ * tests badly: LT_READBACK_FINISH=on.
++ */
++static bool gles_readback_finish(void)
++{
++    static int on = -1;
++
++    if (on < 0) {
++        const char *v = getenv("LT_READBACK_FINISH");
++
++        on = v && (!strcmp(v, "on") || !strcmp(v, "1"));
++    }
++    return on;
++}
++
+ /*
+  * A locked frame row in the guest's BGRA order: @src itself, or @scratch
+  * holding it byte-swapped when the platform could only render RGBA.
+@@ -4412,8 +4597,23 @@ static inline const uint8_t *gles_frame_row(const uint8_t *src, uint8_t *scratch
+     if (gh.ahb.rgba) {
+         const uint32_t *s = (const uint32_t *)src;
+         uint32_t *d = (uint32_t *)scratch;
++        uint32_t i = 0;
++
++#if defined(__aarch64__) && defined(__ARM_NEON)
++        /* Four pixels a byte shuffle, as the Android presenter's own convert does: this runs over
++         * every pixel of every frame on a driver that refused BGRA storage for the surface. */
++        static const uint8_t swap[16] = {
++            2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
++        };
++        uint8x16_t table = vld1q_u8(swap);
+ 
+-        for (uint32_t i = 0; i < pixels; i++) {
++        for (; i + 4 <= pixels; i += 4) {
++            uint8x16_t v = vld1q_u8((const uint8_t *)(s + i));
++
++            vst1q_u8((uint8_t *)(d + i), vqtbl1q_u8(v, table));
++        }
++#endif
++        for (; i < pixels; i++) {
+             uint32_t v = s[i];
+             d[i] = (v & 0xff00ff00u) | (v >> 16 & 0xffu) | (v & 0xffu) << 16;
+         }
+@@ -5285,6 +5485,12 @@ static int gles_present_to_surface_impl(CPUState *cpu, uint32_t base, uint32_t s
+         }
+         gles_present_mark(sample, PRESENT_ACQUIRE);
+         if (frame) {
++            GlesGuestPages pages;
++            bool mapped = !gles_guest_rw_hook && !gles_guest_fault_pending() &&
++                          gles_guest_pages_map(&pages, cpu, base,
++                                               (uint64_t)base + (uint64_t)(rh - 1) * stride +
++                                               (uint64_t)rw * 4);
++
+             if (sample) {
+                 sample->path = 1;
+             }
+@@ -5293,6 +5499,11 @@ static int gles_present_to_surface_impl(CPUState *cpu, uint32_t base, uint32_t s
+                 const uint8_t *src = frame + (size_t)(rh - 1 - y) * fstride;
+ 
+                 src = gles_frame_row(src, gh.readback, rw);
++                if (mapped) {
++                    gles_guest_pages_write(&pages, (uint64_t)base + (uint64_t)y * stride,
++                                           src, (size_t)rw * 4);
++                    continue;
++                }
+                 if (gles_guest_rw(cpu, base + (hwaddr)y * stride,
+                                         (void *)src, rw * 4, 1) != 0) {
+                     /* a page being faulted in reissues the whole present: not a refusal */
+@@ -5357,7 +5568,9 @@ static int gles_present_to_surface_impl(CPUState *cpu, uint32_t base, uint32_t s
+         /* Same as the panel present above: read the drawable, not whichever
+          * offscreen target the guest left bound. */
+         glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, gh.fbo);
+-        glFinish();
++        if (gles_readback_finish()) {
++            glFinish();         /* LT_READBACK_FINISH=on: the drain this path used to take */
++        }
+         if (sample) {
+             sample->path = 2;
+         }
+@@ -5408,6 +5621,17 @@ static int gles_present_to_surface_impl(CPUState *cpu, uint32_t base, uint32_t s
+         }
+         gles_present_mark(sample, PRESENT_CONVERT);
+ 
++        GlesGuestPages pages;
++#ifdef GLES_HOST_AHB
++        bool use_gpq = false;
++#else
++        bool use_gpq = gpq_prep != NULL;
++#endif
++        bool mapped = !use_gpq && !gles_guest_rw_hook && !gles_guest_fault_pending() &&
++                      gles_guest_pages_map(&pages, cpu, base,
++                                           (uint64_t)base + (uint64_t)(rh - 1) * stride +
++                                           (uint64_t)rw * bpp);
++
+         for (y = 0; y < rh; y++) {
+             /* GL's origin is bottom-left, the surface's is top-left. Only the
+              * rw*4 bytes the row actually covers are written, so the staging
+@@ -5415,6 +5639,11 @@ static int gles_present_to_surface_impl(CPUState *cpu, uint32_t base, uint32_t s
+              * already in the destination's layout. */
+             uint8_t *src = gh.readback + (size_t)(rh - 1 - y) * rw * bpp;
+ 
++            if (mapped) {
++                gles_guest_pages_write(&pages, (uint64_t)base + (uint64_t)y * stride,
++                                       src, (size_t)rw * bpp);
++                continue;
++            }
+             if (gles_present_write_row(cpu, base, y, stride, src, rw * bpp) != 0) {
+                 if (!gles_guest_fault_pending() && gles_refuse("present:write")) {
+                     fprintf(stderr, "[gles] present-surface: write failed at row %u "
+@@ -5522,6 +5751,7 @@ static GLESBuffer *gles_buffer_intern(uint32_t name)
+         b = g_new0(GLESBuffer, 1);
+         b->name = name;
+         b->refs = 1;
++        b->generation = 1;
+         g_hash_table_insert(gh.buffers, GUINT_TO_POINTER(name), b);
+     }
+     return b;
+@@ -5550,12 +5780,18 @@ static void gles_buffer_forget(const GLESBuffer *b)
+     unsigned i;
+ 
+     for (i = 0; i < ARRAY_SIZE(arrays); i++) {
++        if (arrays[i]->fbuf_vbo == b) {
++            arrays[i]->fbuf_vbo = NULL;
++        }
+         if (arrays[i]->vbo == b) {
+             gles_buffer_bind(&arrays[i]->vbo, NULL);
+             arrays[i]->ptr = 0;
+         }
+     }
+     for (i = 0; i < GLES_MAX_TEXUNITS; i++) {
++        if (gh.texcoord[i].fbuf_vbo == b) {
++            gh.texcoord[i].fbuf_vbo = NULL;
++        }
+         if (gh.texcoord[i].vbo == b) {
+             gles_buffer_bind(&gh.texcoord[i].vbo, NULL);
+             gh.texcoord[i].ptr = 0;
+@@ -5568,6 +5804,9 @@ static void gles_buffer_forget(const GLESBuffer *b)
+         gles_buffer_bind(&gh.element_buffer, NULL);
+     }
+     for (unsigned i = 0; i < GLES_MAX_ATTRIBS; i++) {
++        if (gh.attr[i].fbuf_vbo == b) {
++            gh.attr[i].fbuf_vbo = NULL;
++        }
+         if (gh.attr[i].vbo == b) {
+             gles_buffer_bind(&gh.attr[i].vbo, NULL);
+             gh.attr[i].ptr = 0;
+@@ -8017,7 +8256,7 @@ static bool gles_es2_bind_attr(CPUState *cpu, unsigned i, uint32_t first,
+                                uint32_t count)
+ {
+     GLESArray *a = &gh.attr[i];
+-    uint32_t esz = gles_type_size(a->type) * a->size, stride, c, k;
++    uint32_t esz = gles_type_size(a->type) * a->size, stride;
+     uint64_t need, off;
+     const uint8_t *base;
+     GLenum type = a->type;
+@@ -8039,31 +8278,68 @@ static bool gles_es2_bind_attr(CPUState *cpu, unsigned i, uint32_t first,
+         }
+         base = a->vbo->data + off;
+     } else {
+-        if (!gles_array_range(a->ptr, stride, esz, first, count, UINT64_C(1) << 32, &off, &need) ||
+-            !gles_scratch(&a->buf, &a->buf_size, need, "attrib")) {
++        uint64_t want;
++        const uint8_t *pooled;
++
++        if (!gles_array_range(a->ptr, stride, esz, first, count, UINT64_C(1) << 32, &off, &need)) {
+             gles_debug_mark();
+             return false;
+         }
+-        if (gles_guest_rw(cpu, off, a->buf, need, 0)) {
+-            if (!gles_guest_fault_pending()) gles_refuse("guest-read:attrib");
+-            return false;
++        want = off;
++        pooled = gles_draw_pool_find(want, need);
++        if (pooled) {
++            base = pooled;
++        } else {
++            uint64_t fetch_va = want;
++            size_t fetch_len = need;
++            uint8_t *dst;
++
++            gles_interleaved_span(a, stride, first, count, want, need, true,
++                                  &fetch_va, &fetch_len);
++            dst = gles_draw_pool_take(fetch_len);
++            if (!dst) {
++                fetch_va = want;
++                fetch_len = need;
++                if (!gles_scratch(&a->buf, &a->buf_size, need, "attrib")) {
++                    gles_debug_mark();
++                    return false;
++                }
++                dst = a->buf;
++            }
++            {
++                uint64_t t0 = gles_t();
++                int rc = gles_guest_rw(cpu, fetch_va, dst, fetch_len, 0);
++                gh.t_fetch += gles_t() - t0;
++                if (rc != 0) {
++                    if (!gles_guest_fault_pending()) gles_refuse("guest-read:attrib");
++                    return false;
++                }
++            }
++            if (dst != a->buf) {
++                gles_draw_pool_record(fetch_va, fetch_len, dst);
++            }
++            base = dst + (want - fetch_va);
+         }
+-        base = a->buf;
+     }
+     if (type == GLES_FIXED) {                   /* no desktop equivalent */
+-        if (!gles_scratch(&a->fbuf, &a->fbuf_size, (size_t)count * a->size * sizeof(float), "attrib")) {
++        size_t vbo_off = a->vbo ? (size_t)(base - a->vbo->data) : 0;
++
++        if (!gles_widen_fixed_or_byte(a, base, vbo_off, count, stride, type, "attrib")) {
+             return false;
+         }
+-        for (c = 0; c < count; c++) {
+-            for (k = 0; k < a->size; k++) {
+-                a->fbuf[c * a->size + k] =
+-                    gles_x(ldl_le_p(base + (size_t)stride * c + k * 4));
+-            }
+-        }
+         base = (const uint8_t *)a->fbuf;
+         type = GL_FLOAT;
+         stride = 0;
+     }
++    if (gles_array_cache && a->host_pointer_valid &&
++        a->host_size == a->size && a->host_type == type &&
++        a->host_normalized == gh.attr_normalized[i] &&
++        a->host_stride == stride && a->host_pointer == base) {
++        gles_es2_attr_enable(i, a, true);
++        return true;
++    }
++    a->host_pointer_valid = false;
++    if (gles_prof) gh.array_pointers++;
+     /* The pointer first, and the array on only once the host has taken it: an
+      * enabled array the host refused keeps its previous pointer, which may be
+      * scratch this very call reallocated. */
+@@ -8077,10 +8353,110 @@ static bool gles_es2_bind_attr(CPUState *cpu, unsigned i, uint32_t first,
+         gles_debug_mark();
+         return false;
+     }
+-    glEnableVertexAttribArray(i);
++    a->host_pointer_valid = true;
++    a->host_size = a->size;
++    a->host_type = type;
++    a->host_normalized = gh.attr_normalized[i];
++    a->host_stride = stride;
++    a->host_pointer = base;
++    gles_es2_attr_enable(i, a, true);
++    return true;
++}
++
++static bool gles_vbo_array_spans(const GLESArray *a, uint32_t hi, bool es2)
++{
++    uint32_t esz, stride;
++
++    if (!a->enabled) {
++        return true;
++    }
++    if (!a->vbo) {
++        return false;
++    }
++    if (es2 ? (a->type == GLES_FIXED)
++            : gles_needs_widen(a->client_state, a->type)) {
++        return false;
++    }
++    esz = gles_type_size(a->type) * a->size;
++    if (!esz) {
++        return false;
++    }
++    stride = a->stride ? a->stride : esz;
++    return (uint64_t)a->ptr + (uint64_t)stride * hi + esz <= a->vbo->size;
++}
++
++static bool gles_es2_vbo_can_span(uint32_t hi)
++{
++    bool any = false;
++
++    for (unsigned i = 0; i < GLES_MAX_ATTRIBS; i++) {
++        if (gh.attr[i].enabled) {
++            any = true;
++            if (!gles_vbo_array_spans(&gh.attr[i], hi, true)) {
++                return false;
++            }
++        }
++    }
++    return any;
++}
++
++static bool gles_es1_vbo_can_span(uint32_t hi)
++{
++    const GLESArray *arrays[] = { &gh.vertex, &gh.color, &gh.normal };
++
++    if (!gh.vertex.enabled || gh.pointsize.enabled) {
++        return false;
++    }
++    for (unsigned i = 0; i < ARRAY_SIZE(arrays); i++) {
++        if (!gles_vbo_array_spans(arrays[i], hi, false)) {
++            return false;
++        }
++    }
++    for (unsigned i = 0; i < GLES_MAX_TEXUNITS; i++) {
++        if (!gles_vbo_array_spans(&gh.texcoord[i], hi, false)) {
++            return false;
++        }
++    }
+     return true;
+ }
+ 
++static void gles_index_bounds(const uint8_t *idx, uint32_t count, uint32_t isz,
++                              uint32_t *lo_out, uint32_t *hi_out)
++{
++    uint32_t i = 0, lo = UINT32_MAX, hi = 0;
++
++#if defined(__aarch64__) && defined(__ARM_NEON)
++    if (isz == 2 && count >= 8) {
++        uint16x8_t vmin = vdupq_n_u16(0xffffu);
++        uint16x8_t vmax = vdupq_n_u16(0);
++        for (; i + 8 <= count; i += 8) {
++            uint16x8_t v = vld1q_u16((const uint16_t *)(idx + (size_t)i * 2));
++            vmin = vminq_u16(vmin, v);
++            vmax = vmaxq_u16(vmax, v);
++        }
++        lo = vminvq_u16(vmin);
++        hi = vmaxvq_u16(vmax);
++    } else if (isz == 1 && count >= 16) {
++        uint8x16_t vmin = vdupq_n_u8(0xffu);
++        uint8x16_t vmax = vdupq_n_u8(0);
++        for (; i + 16 <= count; i += 16) {
++            uint8x16_t v = vld1q_u8(idx + i);
++            vmin = vminq_u8(vmin, v);
++            vmax = vmaxq_u8(vmax, v);
++        }
++        lo = vminvq_u8(vmin);
++        hi = vmaxvq_u8(vmax);
++    }
++#endif
++    for (; i < count; i++) {
++        uint32_t v = (isz == 1) ? idx[i] : lduw_le_p(idx + (size_t)i * 2);
++        lo = MIN(lo, v);
++        hi = MAX(hi, v);
++    }
++    *lo_out = lo;
++    *hi_out = hi;
++}
++
+ /*
+  * The vertices a glDrawElements index list needs, as `first` and `nverts`, and
+  * the index list to draw with. Indices are absolute, so only the vertices
+@@ -8092,26 +8468,27 @@ static bool gles_es2_bind_attr(CPUState *cpu, unsigned i, uint32_t first,
+  * glDrawArrays' `first` works. The copy is gh.ibuf -- in place when the indices
+  * are already there, never into a guest buffer object the guest may draw from
+  * again.
++ *
++ * When every enabled array is already resident in a host VBO (and needs no CPU
++ * widening) with [0 .. hi] in bounds, rebasing is skipped: `idx` is handed
++ * straight to the driver and `first` stays 0, keeping each VBO's base pointer
++ * stable across submesh draws so the host-pointer cache hits.
+  */
+ static const uint8_t *gles_rebase_indices(const uint8_t *idx, uint32_t count,
+-                                          uint32_t isz, uint32_t *first,
+-                                          uint32_t *nverts)
++                                          uint32_t isz, bool es2,
++                                          uint32_t *first, uint32_t *nverts)
+ {
+     uint32_t i, lo = UINT32_MAX, hi = 0;
+     size_t need = (size_t)count * isz;
+ 
+-    for (i = 0; i < count; i++) {
+-        /* An index list inside a VBO starts at an arbitrary offset, so the
+-         * 16-bit read cannot assume alignment the way a cast would. */
+-        uint32_t v = (isz == 1) ? idx[i] : lduw_le_p(idx + i * 2);
+-        lo = MIN(lo, v);
+-        hi = MAX(hi, v);
+-    }
+-    if (!gles_index_range || !count) {
++    gles_index_bounds(idx, count, isz, &lo, &hi);
++    if (!gles_index_range || !count ||
++        (lo > 0 && (es2 ? gles_es2_vbo_can_span(hi)
++                        : gles_es1_vbo_can_span(hi)))) {
+         lo = 0;
+     }
+     *first = lo;
+-    *nverts = hi - lo + 1;
++    *nverts = count ? (hi - lo + 1) : 0;
+     if (!lo) {
+         return idx;
+     }
+@@ -8370,8 +8747,10 @@ static bool gles_es2_emit_vertices(uint32_t count)
+     for (unsigned i = 0; i < count; i++) {
+         memcpy(gh.attr[0].fbuf + i * 4, value, sizeof(value));
+     }
++    gh.attr[0].fbuf_vbo = NULL;
++    gh.attr[0].host_pointer_valid = false;
+     glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, gh.attr[0].fbuf);
+-    glEnableVertexAttribArray(0);
++    gles_es2_attr_enable(0, &gh.attr[0], true);
+     return true;
+ }
+ #endif
+@@ -8586,7 +8965,7 @@ static int64_t gles_es2_draw(CPUState *cpu, bool elements, const uint32_t *a)
+             }
+             idx = gh.ibuf;
+         }
+-        idx = gles_rebase_indices(idx, count, isz, &first, &nverts);
++        idx = gles_rebase_indices(idx, count, isz, true, &first, &nverts);
+         if (!idx) {
+             return -1;
+         }
+@@ -8609,9 +8988,17 @@ static int64_t gles_es2_draw(CPUState *cpu, bool elements, const uint32_t *a)
+         }
+     }
+ #endif
++    gles_draw_fetch.used = 0;
++    gles_draw_fetch.nfetch = 0;
+     for (i = 0; i < GLES_MAX_ATTRIBS; i++) {
++        if (!gh.attr[i].enabled &&
++            (!gles_array_cache || !gh.attr[i].host_enabled)) {
++            continue;
++        }
+         if (gles_es2_bind_attr(cpu, i, first, nverts)) {
+             bound |= 1u << i;
++        } else if (gles_array_cache) {
++            gles_es2_attr_enable(i, &gh.attr[i], false);
+         }
+     }
+     if (gh.fetch_sampler >= 0 && !gles_guest_fault_pending()) {
+@@ -8621,7 +9008,7 @@ static int64_t gles_es2_draw(CPUState *cpu, bool elements, const uint32_t *a)
+     if (!(bound & 1)) {
+         if (!gles_es2_emit_vertices(nverts)) {
+             for (i = 0; i < GLES_MAX_ATTRIBS; i++) {
+-                if (bound & (1u << i)) { glDisableVertexAttribArray(i); }
++                if (bound & (1u << i)) { gles_es2_attr_enable(i, &gh.attr[i], false); }
+             }
+             return -1;
+         }
+@@ -8710,9 +9097,11 @@ static int64_t gles_es2_draw(CPUState *cpu, bool elements, const uint32_t *a)
+                      gles_cur_ctx, gh.program, pixel[0], pixel[1], pixel[2], pixel[3], glGetError());
+     }
+     gles_check_draw(elements ? "glDrawElements(ES2)" : "glDrawArrays(ES2)", mode, count);
+-    for (i = 0; i < GLES_MAX_ATTRIBS; i++) {
+-        if (bound & (1u << i)) {
+-            glDisableVertexAttribArray(i);
++    if (!gles_array_cache) {
++        for (i = 0; i < GLES_MAX_ATTRIBS; i++) {
++            if (bound & (1u << i)) {
++                gles_es2_attr_enable(i, &gh.attr[i], false);
++            }
+         }
+     }
+     gh.draws++;
+@@ -9660,7 +10049,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
+             idx = gh.ibuf;
+         }
+ 
+-        idx = gles_rebase_indices(idx, count, isz, &minidx, &nverts);
++        idx = gles_rebase_indices(idx, count, isz, false, &minidx, &nverts);
+         if (!idx) {
+             return -1;
+         }
+@@ -10133,6 +10522,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
+         glAlphaFunc(a[0], gles_f(a[1]));
+         return 0;
+ 
++    case GLES_ID_glGenVertexArraysEXT:
+     case GLES_ID_glGenVertexArraysOES: {        /* n, guest uint* */
+         uint32_t n = a[0], i;
+         g_autofree uint32_t *ids = NULL;
+@@ -10153,6 +10543,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
+         return 0;
+     }
+ 
++    case GLES_ID_glDeleteVertexArraysEXT:
+     case GLES_ID_glDeleteVertexArraysOES: {     /* n, guest const uint* */
+         uint32_t n = a[0], i;
+         g_autofree uint32_t *ids = NULL;
+@@ -10172,10 +10563,12 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
+         return 0;
+     }
+ 
++    case GLES_ID_glBindVertexArrayEXT:
+     case GLES_ID_glBindVertexArrayOES:          /* array */
+         if (!gles_vao_bind(&gh, a[0])) return gles_reject(GL_INVALID_OPERATION);
+         return 0;
+ 
++    case GLES_ID_glIsVertexArrayEXT:
+     case GLES_ID_glIsVertexArrayOES:            /* array */
+         return a[0] && gles_vao_find(&gh, a[0]) ? 1 : 0;
+ 
+@@ -10255,6 +10648,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
+         b->data = g_realloc(b->data, n ? n : 1);
+         gles_buffer_bytes += n - b->size;
+         b->size = n;
++        b->generation++;
+         b->usage = a[3];
+         b->map_va = b->map_size = 0;        /* new storage ends a mapping */
+         /* A NULL data pointer means "allocate, contents undefined" -- the
+@@ -10302,6 +10696,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
+             }
+             return -1;
+         }
++        b->generation++;
+         return 0;
+     }
+ 
+@@ -10398,9 +10793,12 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
+             return gles_reject(GL_INVALID_VALUE);
+         }
+         /* The flush offset is relative to the mapping, not the buffer. */
+-        if (n && gles_guest_rw(cpu, b->map_va + off,
++        if (n) {
++            if (gles_guest_rw(cpu, b->map_va + off,
+                               b->data + b->map_offset + off, n, 0) != 0) {
+-            return -1;
++                return -1;
++            }
++            b->generation++;
+         }
+         return 0;
+     }
+@@ -10414,13 +10812,15 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
+         }
+         if ((b->map_range ? ((b->map_access & 2) && !(b->map_access & 0x10)) :
+              b->map_access != 0x88B8 /* READ_ONLY */) &&
+-            b->map_offset <= b->size && b->map_size <= b->size - b->map_offset &&
+-            gles_guest_rw(cpu, b->map_va, b->data + b->map_offset, b->map_size, 0) != 0) {
+-            if (!gles_guest_fault_pending() && gles_refuse("guest-read:glUnmapBuffer")) {
+-                fprintf(stderr, "[gles] glUnmapBuffer: cannot read %u bytes at guest 0x%08x\n",
+-                        b->map_size, b->map_va);
++            b->map_offset <= b->size && b->map_size <= b->size - b->map_offset) {
++            if (gles_guest_rw(cpu, b->map_va, b->data + b->map_offset, b->map_size, 0) != 0) {
++                if (!gles_guest_fault_pending() && gles_refuse("guest-read:glUnmapBuffer")) {
++                    fprintf(stderr, "[gles] glUnmapBuffer: cannot read %u bytes at guest 0x%08x\n",
++                            b->map_size, b->map_va);
++                }
++                return -1;                      /* reissued after the fault, or GL_FALSE */
+             }
+-            return -1;                          /* reissued after the fault, or GL_FALSE */
++            b->generation++;
+         }
+         b->map_va = b->map_size = 0;
+         return 1;

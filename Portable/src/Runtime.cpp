@@ -1,0 +1,1564 @@
+#include "Internal.hpp"
+#include "MotionClock.hpp"
+#include "Lifecycle.hpp"
+#include "PcmEpoch.hpp"
+#include "VmPauseControl.hpp"
+#include "GuestShutdownAdmission.hpp"
+#include "GuestPackageJudge.hpp"
+#include "FrameStorage.hpp"
+#include "Base64.hpp"
+#include "Carrier.hpp"
+#include "Os.hpp"
+#include "qemu-ios-ui.h"
+#include "qemu-macos-extras.h"
+#include <atomic>
+#include <array>
+#include <chrono>
+#include <condition_variable>
+#include <cmath>
+#include <deque>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <limits>
+#include <algorithm>
+#include <climits>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+#ifdef __linux__
+#include <sched.h>
+#endif
+namespace lt {
+/*
+ * Keep the engine on the high-capacity cores of a heterogeneous (big.LITTLE)
+ * CPU. QEMU creates its vCPU, RCU and I/O threads from the calling thread, so
+ * they inherit this mask. The guest's load is bursty (a timer interrupt every
+ * millisecond, then work), which the Android scheduler reads as light load and
+ * places on little cores: on a Poco F3 that made a cold boot 1.4-1.7x slower
+ * than pinning to cores 4-7, and 5x slower when it stayed on cores 0-3.
+ * Cores at least half as capable as the biggest are kept, so the vCPU and the
+ * main loop never share one prime core. No-op on symmetric CPUs and when the
+ * kernel exposes no capacities. LT_ENGINE_CPUS=off disables it.
+ */
+static void prefer_fast_cores() {
+#ifdef __linux__
+    const char *env = getenv("LT_ENGINE_CPUS");
+    if (env && !strcmp(env, "off"))
+        return;
+    std::vector<long> capacity;
+    for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+        char path[96];
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d", cpu);
+        if (access(path, F_OK) != 0)
+            break;
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
+        long value = 0;
+        if (FILE *f = fopen(path, "re")) {
+            if (fscanf(f, "%ld", &value) != 1)
+                value = 0;
+            fclose(f);
+        }
+        capacity.push_back(value);  /* 0: unknown (e.g. offline), never selected */
+    }
+    long biggest = 0, smallest = LONG_MAX;
+    for (long c : capacity) {
+        biggest = std::max(biggest, c);
+        if (c > 0)
+            smallest = std::min(smallest, c);
+    }
+    if (capacity.empty() || biggest <= 0 || smallest * 2 > biggest)
+        return;
+    /* Not intersected with sched_getaffinity(): that reports only the cores
+     * active right now, and Qualcomm's core_ctl isolates idle big cores, which
+     * would pin us away from exactly the cores we want. The kernel applies the
+     * cpuset itself, and core_ctl unisolates cores once our threads load them. */
+    cpu_set_t fast;
+    CPU_ZERO(&fast);
+    for (size_t cpu = 0; cpu < capacity.size(); cpu++)
+        if (capacity[cpu] * 2 >= biggest)
+            CPU_SET(cpu, &fast);
+    if (CPU_COUNT(&fast) > 0)
+        sched_setaffinity(0, sizeof fast, &fast);
+#endif
+}
+static uint64_t now_ns() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
+}
+struct Engine {
+    void *library = nullptr;
+    decltype(&qemu_ios_main) main = nullptr;
+    decltype(&qemu_ios_portable_board_at) board_at = nullptr;
+    decltype(&qemu_ios_portable_board) board = nullptr;
+    decltype(&qemu_ios_portable_frame_copy) frame = nullptr;
+    decltype(&qemu_ios_portable_touch) touch = nullptr;
+    decltype(&qemu_ios_portable_input_status) input_status = nullptr;
+    decltype(&qemu_ios_portable_motion) motion = nullptr;
+    decltype(&qemu_ios_portable_cancel_input) cancel = nullptr;
+    decltype(&qemu_ios_ui_ready) ready = nullptr;
+    decltype(&qemu_ios_ui_paused) paused = nullptr;
+    decltype(&qemu_ios_ui_storage_failed) storage_failed = nullptr;
+    decltype(&qemu_ios_ui_guest_shutdown_confirmed) shutdown_confirmed = nullptr;
+    decltype(&qemu_ios_ui_display_sleeping) display_sleeping = nullptr;
+    decltype(&qemu_ios_ui_backlight_level) backlight_level = nullptr;
+    decltype(&qemu_ios_ui_pause) pause = nullptr;
+    decltype(&qemu_ios_ui_resume) resume = nullptr;
+    decltype(&qemu_ios_ui_shutdown) shutdown = nullptr;
+    decltype(&qemu_ios_ui_quit) quit = nullptr;
+    decltype(&qemu_ios_ui_button) button = nullptr;
+    decltype(&qemu_ios_agent_request) agent_request = nullptr;
+    decltype(&qemu_ios_agent_result) agent_result = nullptr;
+    decltype(&qemu_ios_agent_free_result) agent_free = nullptr;
+    decltype(&qemu_ios_agent_cancel) agent_cancel = nullptr;
+    decltype(&qemu_ios_agent_status) agent_status = nullptr;
+    decltype(&qemu_ios_audio_capture_start) audio_start = nullptr;
+    decltype(&qemu_ios_audio_capture_read) audio_read = nullptr;
+    decltype(&qemu_ios_audio_capture_stop) audio_stop = nullptr;
+    // Optional: an engine built before the camera tap lacks all four.
+    decltype(&qemu_ios_camera_write) camera_write = nullptr;
+    decltype(&qemu_ios_camera_flush) camera_flush = nullptr;
+    decltype(&qemu_ios_camera_sensor) camera_sensor = nullptr;
+    decltype(&qemu_ios_camera_state) camera_state = nullptr;
+    // Optional: an engine built before the microphone tap lacks all three.
+    decltype(&qemu_ios_microphone_write) mic_write = nullptr;
+    decltype(&qemu_ios_microphone_flush) mic_flush = nullptr;
+    decltype(&qemu_ios_microphone_state) mic_state = nullptr;
+    decltype(&qemu_ios_profile_start) profile_start = nullptr;
+    decltype(&qemu_ios_profile_stop) profile_stop = nullptr;
+    decltype(&qemu_ios_profile_status) profile_status = nullptr;
+    // Optional: older engines lack it and are polled instead.
+    decltype(&qemu_ios_ui_attach) attach = nullptr;
+    // Optional: engines before the guest-package hypercalls lack it.
+    decltype(&qemu_ios_guest_package_report) package_report = nullptr;
+    // Optional: engines before the storage counters lack it.
+    decltype(&qemu_ios_storage_stats) storage_stats = nullptr;
+    // Optional: the cellular modem (engines before it lack all three).
+    decltype(&qemu_ios_ui_modem_set) modem_set = nullptr;
+    decltype(&qemu_ios_ui_modem_status) modem_status = nullptr;
+    decltype(&qemu_ios_ui_modem_free) modem_free = nullptr;
+    // Optional: the vibration motor (engines before API 2.2 lack it).
+    decltype(&qemu_ios_ui_vibrator) vibrator = nullptr;
+    void (*storage_sync_hold)(bool) = nullptr;  // qemu_ios_storage_sync_hold; typed here so older headers build
+    // Optional: the battery level/charging control.
+    decltype(&qemu_ios_ui_battery) battery_set = nullptr;
+    template <class F> F symbol(const char *n) {
+        auto p = dlsym(library, n);
+        require(p, std::string("engine symbol missing: ") + n, LT_UNSUPPORTED);
+        return reinterpret_cast<F>(p);
+    }
+    explicit Engine(const char *path) {
+        require(path && *path, "engine library missing");
+        // QEMU registers process-global type/module callbacks at library load. Keep
+        // code resident even when a discovery-only handle is released.
+        int flags = RTLD_NOW | RTLD_GLOBAL;
+#ifdef RTLD_NODELETE
+        flags |= RTLD_NODELETE;
+#endif
+        library = dlopen(path, flags);
+        if (!library) {
+            const char *e = dlerror();
+            throw Failure(LT_ENGINE, e ? e : "engine load failed");
+        }
+        try {
+            auto version = symbol<decltype(&qemu_ios_api_version)>("qemu_ios_api_version");
+            require((version() >> 16) == 2, "incompatible qemu_ios API major", LT_UNSUPPORTED);
+            auto portable = symbol<decltype(&qemu_ios_portable_version)>("qemu_ios_portable_version");
+            require(portable() == 1, "incompatible portable engine ABI", LT_UNSUPPORTED);
+#define LOAD(member, name) member = symbol<decltype(member)>(#name)
+            LOAD(main, qemu_ios_main);
+            LOAD(board_at, qemu_ios_portable_board_at);
+            LOAD(board, qemu_ios_portable_board);
+            LOAD(frame, qemu_ios_portable_frame_copy);
+            LOAD(touch, qemu_ios_portable_touch);
+            LOAD(input_status, qemu_ios_portable_input_status);
+            LOAD(motion, qemu_ios_portable_motion);
+            LOAD(cancel, qemu_ios_portable_cancel_input);
+            LOAD(ready, qemu_ios_ui_ready);
+            LOAD(paused, qemu_ios_ui_paused);
+            LOAD(storage_failed, qemu_ios_ui_storage_failed);
+            LOAD(shutdown_confirmed, qemu_ios_ui_guest_shutdown_confirmed);
+            LOAD(display_sleeping, qemu_ios_ui_display_sleeping);
+            LOAD(backlight_level, qemu_ios_ui_backlight_level);
+            LOAD(pause, qemu_ios_ui_pause);
+            LOAD(resume, qemu_ios_ui_resume);
+            LOAD(shutdown, qemu_ios_ui_shutdown);
+            LOAD(quit, qemu_ios_ui_quit);
+            LOAD(button, qemu_ios_ui_button);
+            LOAD(agent_request, qemu_ios_agent_request);
+            LOAD(agent_result, qemu_ios_agent_result);
+            LOAD(agent_free, qemu_ios_agent_free_result);
+            LOAD(agent_cancel, qemu_ios_agent_cancel);
+            LOAD(agent_status, qemu_ios_agent_status);
+            LOAD(audio_start, qemu_ios_audio_capture_start);
+            LOAD(audio_read, qemu_ios_audio_capture_read);
+            LOAD(audio_stop, qemu_ios_audio_capture_stop);
+#undef LOAD
+            profile_start = reinterpret_cast<decltype(profile_start)>(dlsym(library, "qemu_ios_profile_start"));
+            profile_stop = reinterpret_cast<decltype(profile_stop)>(dlsym(library, "qemu_ios_profile_stop"));
+            profile_status = reinterpret_cast<decltype(profile_status)>(dlsym(library, "qemu_ios_profile_status"));
+            attach = reinterpret_cast<decltype(attach)>(dlsym(library, "qemu_ios_ui_attach"));
+            mic_write = reinterpret_cast<decltype(mic_write)>(dlsym(library, "qemu_ios_microphone_write"));
+            mic_flush = reinterpret_cast<decltype(mic_flush)>(dlsym(library, "qemu_ios_microphone_flush"));
+            mic_state = reinterpret_cast<decltype(mic_state)>(dlsym(library, "qemu_ios_microphone_state"));
+            // Optional together: the engine that has one of these has all of them.
+            camera_write = reinterpret_cast<decltype(camera_write)>(dlsym(library, "qemu_ios_camera_write"));
+            camera_flush = reinterpret_cast<decltype(camera_flush)>(dlsym(library, "qemu_ios_camera_flush"));
+            camera_sensor = reinterpret_cast<decltype(camera_sensor)>(dlsym(library, "qemu_ios_camera_sensor"));
+            camera_state = reinterpret_cast<decltype(camera_state)>(dlsym(library, "qemu_ios_camera_state"));
+            package_report =
+                reinterpret_cast<decltype(package_report)>(dlsym(library, "qemu_ios_guest_package_report"));
+            storage_stats =
+                reinterpret_cast<decltype(storage_stats)>(dlsym(library, "qemu_ios_storage_stats"));
+            modem_set = reinterpret_cast<decltype(modem_set)>(dlsym(library, "qemu_ios_ui_modem_set"));
+            modem_status = reinterpret_cast<decltype(modem_status)>(dlsym(library, "qemu_ios_ui_modem_status"));
+            modem_free = reinterpret_cast<decltype(modem_free)>(dlsym(library, "qemu_ios_ui_modem_free"));
+            if (!modem_set || !modem_status || !modem_free)
+                modem_set = nullptr, modem_status = nullptr, modem_free = nullptr;
+            vibrator = reinterpret_cast<decltype(vibrator)>(dlsym(library, "qemu_ios_ui_vibrator"));
+            storage_sync_hold =
+                reinterpret_cast<decltype(storage_sync_hold)>(dlsym(library, "qemu_ios_storage_sync_hold"));
+            battery_set = reinterpret_cast<decltype(battery_set)>(dlsym(library, "qemu_ios_ui_battery"));
+        } catch (...) {
+            dlclose(library);
+            library = nullptr;
+            throw;
+        }
+    }
+    ~Engine() {
+        if (library)
+            dlclose(library);
+    }
+    QemuIosPortableBoard find_board(const std::string &id) {
+        for (int index = 0; index < 128; index++) {
+            QemuIosPortableBoard facts{sizeof(facts), 1, {}, {}, 0, 0, 0, 0, 0, 0};
+            int result = board_at(index, &facts);
+            if (result == QEMU_IOS_UNSUPPORTED)
+                break;
+            require(result == QEMU_IOS_OK, "engine board discovery failed", LT_ENGINE);
+            if (id == facts.board || id == facts.machine)
+                return facts;
+        }
+        throw Failure(LT_UNSUPPORTED, "engine does not expose board: " + id);
+    }
+};
+static void result(int r) {
+    if (r == QEMU_IOS_OK || r == QEMU_IOS_QUEUED)
+        return;
+    if (r == QEMU_IOS_UNSUPPORTED)
+        throw Failure(LT_UNSUPPORTED, "guest board does not support this operation");
+    if (r == QEMU_IOS_NOT_READY || r == QEMU_IOS_BUSY || r == QEMU_IOS_STALE)
+        throw Failure(LT_AGAIN, "engine not ready, busy, or stale input");
+    throw Failure(LT_INVALID, "engine rejected operation: " + std::to_string(r));
+}
+static std::atomic<bool> process_started{false};
+struct PcmPacket {
+    std::vector<int16_t> samples;
+    uint32_t bytes = 0;
+    uint64_t timestamp = 0;
+};
+struct CachedBoardList {
+    std::string path;
+    dev_t dev = 0;
+    ino_t ino = 0;
+    off_t size = 0;
+    int64_t mtime_sec = 0;
+    int64_t mtime_nsec = 0;
+    std::vector<QemuIosPortableBoard> boards;
+};
+static std::mutex board_cache_mutex;
+static CachedBoardList board_cache;
+} // namespace lt
+struct lt_runtime {
+    lt_device *device;
+    std::unique_ptr<lt::Engine> engine;
+    std::thread guest, publisher;
+    std::atomic<bool> done{false}, started{false}, stopping{false}, confirmed{false}, storage_failed{false},
+        publisher_running{false}, frame_fd_exported{false};
+    std::atomic<int> exit_code{0};
+    std::atomic<bool> shutdown_requested{false}, shutdown_reply_received{false}, worker_failed{false};
+    std::atomic<uint32_t> shutdown_phase{0}, shutdown_route{0}, agent_state{0};
+    std::atomic<int32_t> shutdown_reply_status{0};
+    std::atomic<uint64_t> frame_count{0};
+    std::atomic<uint64_t> frame_sequence{0}, frame_timestamp{0}, frame_published{0}, pcm_captured{0}, pcm_pulled{0};
+    std::mutex mutex, publish_mutex;
+    // The engine signals each captured frame (on QEMU's main loop, holding the
+    // BQL) so the publisher copies it at once instead of on its next 10 ms poll.
+    std::mutex wake_mutex;
+    std::condition_variable wake;
+    uint64_t engine_frames = 0;
+    void notify_publisher() {
+        {
+            std::lock_guard<std::mutex> lock(wake_mutex);
+            engine_frames++;
+        }
+        wake.notify_all();
+    }
+    // Called on the publisher thread after each publication; see the header.
+    std::mutex listener_mutex;
+    lt_frame_listener listener = nullptr;
+    void *listener_opaque = nullptr;
+    static void engine_frame(void *opaque) {
+        auto *r = static_cast<lt_runtime *>(opaque);
+        {
+            std::lock_guard<std::mutex> lock(r->wake_mutex);
+            r->engine_frames++;
+        }
+        r->wake.notify_one();
+    }
+    int frame_fd = -1;
+    // Perf work: LT_FRAME_LOG=path appends "monotonic_ns sequence" for each published frame
+    // (tools/perf/framestats.py turns it into fps percentiles, hitches and a chart).
+    FILE *frame_log = nullptr;
+    int debug_qmp_fd = -1;
+    std::string debug_qmp_path, debug_qmp_endpoint;
+    lt_shared_frame *shared = nullptr;
+    size_t mapping_bytes = 0;
+    std::vector<char *> argv;
+    bool debug_touch_trace = false;
+    std::vector<uint8_t> scratch;
+    uint64_t serial = 0, input_id = 0;
+    lt::PcmCaptureEpoch audio_capture;
+    lt::MotionClock motion_clock;
+    uint64_t guest_sequence = 0, guest_deadline = 0;
+    std::string guest_wire_id;
+    lt_guest_result guest_result{sizeof(lt_guest_result), 1, 0, 0, 0, 0, 0, {}};
+    uint64_t guest_capabilities = 0;
+    lt::PcmEpochQueue<lt::PcmPacket> pcm;
+    lt::VmPauseControl vm_pause;
+    bool audio_enabled = false;
+    // The modem (Carrier.hpp): the settings it was last given (at boot, then by reload_carrier), whether a reload
+    // waits for the engine, and its writes so far against those the status snapshot reflects (stale errors).
+    bool has_modem = false;
+    std::mutex carrier_mutex;
+    lt::carrier::Settings carrier_applied;
+    bool carrier_pending = false;
+    uint64_t modem_writes = 0, modem_reflected = 0, modem_asked = 0;
+    // The engine keeps one refresh queued at most, so a snapshot taken before a write can still come back after the
+    // next call: one identical to the last snapshot before the write counts as not reflecting it, for a while.
+    std::string modem_last_raw, modem_before_write;
+    uint64_t modem_write_ns = 0;
+    std::string fault;
+    explicit lt_runtime(lt_device *d) : device(d) {}
+    ~lt_runtime() {
+        if (guest.joinable())
+            guest.join();
+        if (publisher.joinable())
+            publisher.join();
+        if (engine && engine->attach)
+            engine->attach(nullptr, nullptr);
+        if (shared)
+            munmap(shared, mapping_bytes);
+        if (frame_fd >= 0)
+            close(frame_fd);
+        if (frame_log)
+            fclose(frame_log);
+        if (debug_qmp_fd >= 0) {
+            struct stat st {};
+            if (lstat(debug_qmp_path.c_str(), &st) == 0 && S_ISSOCK(st.st_mode) && st.st_uid == geteuid())
+                unlink(debug_qmp_path.c_str());
+            close(debug_qmp_fd);
+        }
+    }
+    // Without verdicts the guest's loader reverts any package it was not told is good after two
+    // boots and refuses it from then on (GuestPackageJudge).
+    void judge_package(lt::GuestPackageJudge &judge, bool paused) {
+        int64_t serial = -1;
+        int32_t result = 0;
+        bool reported = engine->package_report(&serial, &result);
+        auto verdict = judge.observe(lt::now_ns(), !paused, agent_state.load(), reported, serial);
+        if (verdict == lt::GuestPackageJudge::Verdict::none)
+            return;
+        bool good = verdict == lt::GuestPackageJudge::Verdict::good;
+        fprintf(stderr, "lighttouch: guest package serial %lld (loader result %d) judged %s\n",
+                (long long)judge.serial(), int(result), good ? "good" : "bad");
+        try {
+            lt::record_guest_verdict(device, good, judge.serial());
+        } catch (const std::exception &e) {
+            fprintf(stderr, "lighttouch: could not record the guest package verdict: %s\n", e.what());
+        }
+    }
+    lt::FrameCopy copy_engine_frame(void *pixels, size_t capacity, uint64_t since, lt_frame_info &out) {
+        QemuIosPortableFrame meta{sizeof(meta), 1, 0, 0, 0, 0, 0, 0, 0};
+        const int rc = engine->frame(pixels, capacity, since, &meta);
+        if (rc == QEMU_IOS_NO_FRAME)
+            return lt::FrameCopy::no_frame;
+        if (rc == QEMU_IOS_NOT_READY)
+            return lt::FrameCopy::not_ready;
+        if (rc != QEMU_IOS_BUFFER_SMALL)
+            lt::result(rc);
+        out = {sizeof(out), 1, meta.width, meta.height, meta.stride, meta.format,
+               meta.serial, meta.timestamp_ns, meta.required_bytes};
+        return rc == QEMU_IOS_OK ? lt::FrameCopy::copied : lt::FrameCopy::small;
+    }
+    void publish() {
+        bool quit_sent = false;
+        static_assert(lt::GuestShutdownAdmission::boot_budget_ns == uint64_t(LT_SHUTDOWN_AGENT_WAIT_MS) * 1000000);
+        lt::GuestShutdownAdmission shutdown_admission;
+        // A device whose agent answered on an earlier boot gets one on this boot too: a Stop before it answers waits
+        // for it (GuestShutdownAdmission::boot_budget_ns) rather than pressing Power on a booting guest.
+        try {
+            if (lt::guest_agent_expected(device))
+                shutdown_admission.expect_agent();
+        } catch (const std::exception &e) {
+            fprintf(stderr, "lighttouch: could not read the guest package verdicts: %s\n", e.what());
+        }
+        lt::GuestPackageJudge package_judge;
+        int16_t pcm_scratch[8192];
+        while (!done) {
+            bool idle_paused = false;
+            try {
+                if (engine->ready()) {
+                    const bool actual_paused = engine->paused();
+                    lt::VmPauseControl::Action pause_action = lt::VmPauseControl::Action::none;
+                    bool shutdown_ready = false;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        pause_action = vm_pause.step(actual_paused, true); // Inside engine->ready() boundary.
+                        shutdown_ready = stopping && vm_pause.capture_allowed(actual_paused);
+                    }
+                    if (pause_action == lt::VmPauseControl::Action::pause)
+                        engine->pause();
+                    else if (pause_action == lt::VmPauseControl::Action::resume)
+                        engine->resume();
+                    idle_paused = actual_paused && pause_action == lt::VmPauseControl::Action::none && !stopping &&
+                                  !shutdown_admission.pending();
+                    agent_state = uint32_t(engine->agent_status());
+                    shutdown_admission.observe(agent_state.load());
+                    if (engine->package_report && !stopping)
+                        judge_package(package_judge, actual_paused);
+                    if (shutdown_ready && shutdown_requested.exchange(false)) {
+                        shutdown_phase = 2;
+                        engine->cancel();
+                        std::string cancelled;
+                        {
+                            std::lock_guard<std::mutex> lock(mutex);
+                            if (guest_result.state == 1) {
+                                cancelled = guest_wire_id;
+                                guest_result.state = 4;
+                            }
+                        }
+                        if (!cancelled.empty())
+                            engine->agent_cancel(cancelled.c_str());
+                        if (engine->paused())
+                            engine->resume();
+                        if (shutdown_admission.request(lt::now_ns(), engine->display_sleeping()))
+                            engine->button(QEMU_IOS_BUTTON_HOME, true); // Wake without a power-button toggle.
+                    }
+                    // Balance our wake even if the pause-admission boundary
+                    // changes. Route selection alone does not own release.
+                    if (shutdown_admission.release_wake(lt::now_ns()))
+                        engine->button(QEMU_IOS_BUTTON_HOME, false);
+                    if (shutdown_ready && shutdown_admission.pending()) {
+                        // Cancellation can revoke a previously alive agent's
+                        // claim. Read again instead of using the pre-cancel poll.
+                        agent_state = uint32_t(engine->agent_status());
+                        if (shutdown_admission.admit(agent_state.load(), lt::now_ns())) {
+                            shutdown_phase = 3;
+                            int route = engine->shutdown();
+                            lt::require(route > 0, "engine did not admit guest shutdown", LT_ENGINE);
+                            shutdown_route = uint32_t(route);
+                            shutdown_phase = 4;
+                        } else {
+                            shutdown_phase = 6; // Refresh within the original shutdown deadline.
+                        }
+                    }
+                    if (stopping && shutdown_route == 1 && !shutdown_reply_received) {
+                        char *raw = engine->agent_result();
+                        if (raw) {
+                            std::unique_ptr<char, decltype(engine->agent_free)> reply(raw, engine->agent_free);
+                            std::string text(raw, strnlen(raw, 8192));
+                            const std::string prefix = "qemu-ios-shutdown ";
+                            if (text.rfind(prefix, 0) == 0) {
+                                size_t end = text.find('\n');
+                                lt::require(end != std::string::npos, "invalid guest shutdown reply");
+                                size_t parsed = 0;
+                                long status = std::stol(text.substr(prefix.size(), end - prefix.size()), &parsed);
+                                lt::require(parsed == end - prefix.size() && status >= INT32_MIN && status <= INT32_MAX,
+                                            "invalid shutdown reply status");
+                                shutdown_reply_status = int32_t(status);
+                                shutdown_reply_received = true;
+                            }
+                        }
+                    }
+                    if (engine->storage_failed())
+                        storage_failed = true;
+                    if (engine->shutdown_confirmed()) {
+                        confirmed = true;
+                        shutdown_phase = 5;
+                        if (!quit_sent) {
+                            engine->cancel();
+                            engine->quit();
+                            quit_sent = true;
+                        }
+                    }
+                    lt_frame_info f{sizeof(f), 1, 0, 0, 0, 0, 0, 0, 0};
+                    bool published_new = false;
+                    {
+                        std::lock_guard<std::mutex> pub_lock(publish_mutex);
+                        if (frame_fd_exported.load(std::memory_order_relaxed)) {
+                            const auto acquired = lt::acquire_frame(
+                                scratch, serial, f, [this](void *pixels, size_t capacity, uint64_t since, lt_frame_info &out) {
+                                    return copy_engine_frame(pixels, capacity, since, out);
+                                });
+                            lt::require(acquired != lt::FrameAcquire::invalid, "engine returned invalid frame",
+                                        LT_ENGINE);
+                            if (acquired == lt::FrameAcquire::copied) {
+                                lt::require(lt::publish_frame(shared, f, scratch.data(), scratch.size()),
+                                            "invalid shared frame publication", LT_ENGINE);
+                                published_new = true;
+                            }
+                        } else {
+                            const auto probed = copy_engine_frame(nullptr, 0, serial, f);
+                            if (probed != lt::FrameCopy::no_frame && probed != lt::FrameCopy::not_ready) {
+                                lt::require(lt::valid_frame(f) && f.sequence > serial, "engine returned invalid frame",
+                                            LT_ENGINE);
+                                lt::require(lt::publish_frame_metadata(shared, f),
+                                            "invalid shared frame publication", LT_ENGINE);
+                                published_new = true;
+                            }
+                        }
+                        if (published_new) {
+                            serial = f.sequence;
+                            frame_sequence = f.sequence;
+                            frame_timestamp = f.timestamp_ns;
+                            frame_published = lt::now_ns();
+                            frame_count++;
+                        }
+                    }
+                    if (published_new) {
+                        if (frame_log) {
+                            fprintf(frame_log, "%llu %llu\n", (unsigned long long)frame_published.load(),
+                                    (unsigned long long)f.sequence);
+                            fflush(frame_log);
+                        }
+                        std::lock_guard<std::mutex> lock(listener_mutex);
+                        if (listener)
+                            listener(listener_opaque, f.sequence);
+                    }
+                    if (audio_enabled) {
+                        uint64_t read_epoch;
+                        bool suspended;
+                        {
+                            std::lock_guard<std::mutex> lock(mutex);
+                            read_epoch = pcm.epoch;
+                            suspended = pcm.suspended || stopping || !vm_pause.capture_allowed(actual_paused);
+                        }
+                        // Stop/start belongs to this publisher alone. A new
+                        // capture generation synchronously clears the engine
+                        // ring; stopping alone leaves its queued packets intact.
+                        const bool vm_paused = actual_paused;
+                        audio_capture.synchronize(read_epoch, suspended, vm_paused,
+                                                  [&](uint64_t generation) { engine->audio_stop(generation); },
+                                                  [&] { return engine->audio_start(); });
+                        if (!suspended && !vm_paused && audio_capture.generation) {
+                            for (int i = 0; i < 8; i++) {
+                                double seconds = 0;
+                                int bytes = engine->audio_read(audio_capture.generation, pcm_scratch,
+                                                               int(sizeof pcm_scratch), &seconds);
+                                {
+                                    std::lock_guard<std::mutex> lock(mutex);
+                                    if (read_epoch != pcm.epoch || pcm.suspended || stopping) {
+                                        if (bytes > 0 && bytes <= int(sizeof pcm_scratch) && bytes % 4 == 0) {
+                                            pcm_captured += bytes / 4;
+                                            pcm.dropped += bytes / 4;
+                                        }
+                                        break;
+                                    }
+                                }
+                                if (bytes < 0) {
+                                    throw lt::Failure(LT_ENGINE, "engine PCM capture overflow/failure");
+                                }
+                                if (!bytes)
+                                    break;
+                                lt::require(bytes <= int(sizeof pcm_scratch) && bytes % 4 == 0,
+                                            "invalid engine PCM packet", LT_ENGINE);
+                                lt::PcmPacket p;
+                                p.bytes = uint32_t(bytes);
+                                p.samples.assign(pcm_scratch, pcm_scratch + (bytes / 2));
+                                pcm_captured += p.bytes / 4;
+                                p.timestamp = uint64_t(std::max(0.0, seconds) * 1e9);
+                                std::lock_guard<std::mutex> lock(mutex);
+                                pcm.append(read_epoch, std::move(p));
+                            }
+                        }
+                    }
+                }
+            } catch (const std::exception &e) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    fault = e.what();
+                }
+                worker_failed = true;
+                if (engine->ready() && !quit_sent) {
+                    if (shutdown_admission.wake_down())
+                        engine->button(QEMU_IOS_BUTTON_HOME, false);
+                    engine->cancel();
+                    engine->quit();
+                    quit_sent = true;
+                }
+            }
+            {
+                std::unique_lock<std::mutex> lock(wake_mutex);
+                const uint64_t seen = engine_frames;
+                wake.wait_for(lock, std::chrono::milliseconds(idle_paused ? 100 : 10),
+                              [&] { return engine_frames != seen || done.load(std::memory_order_relaxed); });
+            }
+        }
+        if (shutdown_admission.wake_down() && engine->ready())
+            engine->button(QEMU_IOS_BUTTON_HOME, false);
+        try {
+            lt::clean_device(device, confirmed && !storage_failed && !worker_failed && exit_code == 0);
+        } catch (const std::exception &e) {
+            std::lock_guard<std::mutex> lock(mutex);
+            fault = e.what();
+            storage_failed = true;
+        }
+        device->active = false;
+        publisher_running = false;
+    }
+};
+namespace lt {
+// Writes the properties of the record's saved carrier settings that differ from what the modem was last given. The
+// caller holds carrier_mutex. Before the engine is ready nothing can be written: it waits for the next poll.
+static void apply_carrier(lt_runtime *r) {
+    if (!r->engine->ready()) {
+        r->carrier_pending = true;
+        return;
+    }
+    require(r->engine->modem_set, "engine has no cellular modem hooks", LT_UNSUPPORTED);
+    const auto target = carrier::load(r->device->carrier);
+    const auto now = carrier::properties(r->carrier_applied);
+    const auto want = carrier::properties(target);
+    for (size_t i = 0; i < want.size(); i++) {
+        if (want[i].second == now[i].second)
+            continue;
+        require(r->engine->modem_set(want[i].first.c_str(), want[i].second.c_str()),
+                "the modem did not take " + want[i].first, LT_ENGINE);
+        r->modem_writes++;
+        r->modem_before_write = r->modem_last_raw;
+        r->modem_write_ns = now_ns();
+    }
+    r->carrier_applied = target;
+    r->carrier_pending = false;
+}
+// The modem's gps-fix rules (ios_baseband_gps.c ios_bb_gps_set): "" or lat,lon[,alt[,speed[,course[,accuracy]]]].
+static bool gps_fix_ok(const std::string &spec) {
+    if (spec.empty())
+        return true;
+    double v[6] = {0, 0, 0, 0, -1, 5};
+    int n = 0;
+    const char *p = spec.c_str();
+    for (;;) {
+        char *end = nullptr;
+        if (n == 6)
+            return false;
+        v[n++] = std::strtod(p, &end);
+        if (end == p || !std::isfinite(v[n - 1]) || (*end && *end != ','))
+            return false;
+        if (!*end)
+            break;
+        p = end + 1;
+    }
+    return n >= 2 && std::fabs(v[0]) <= 90 && std::fabs(v[1]) <= 180 && std::fabs(v[2]) <= 100000 && v[3] >= 0 &&
+           v[3] <= 1000 && v[4] < 360 && v[5] > 0 && v[5] <= 100000;
+}
+} // namespace lt
+extern "C" {
+lt_status lt_engine_board(const char *library, const char *board, lt_board_info *out, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::abi(out);
+        lt::require(board, "board required");
+        lt::require(library && *library, "engine library missing");
+        static_assert(sizeof(lt_board_info) == sizeof(QemuIosPortableBoard));
+        struct stat st {};
+        if (stat(library, &st) == 0) {
+#ifdef __APPLE__
+            const int64_t mtime_sec = int64_t(st.st_mtimespec.tv_sec);
+            const int64_t mtime_nsec = int64_t(st.st_mtimespec.tv_nsec);
+#else
+            const int64_t mtime_sec = int64_t(st.st_mtim.tv_sec);
+            const int64_t mtime_nsec = int64_t(st.st_mtim.tv_nsec);
+#endif
+            std::lock_guard<std::mutex> lock(lt::board_cache_mutex);
+            if (lt::board_cache.path != library || lt::board_cache.dev != st.st_dev ||
+                lt::board_cache.ino != st.st_ino || lt::board_cache.size != st.st_size ||
+                lt::board_cache.mtime_sec != mtime_sec || lt::board_cache.mtime_nsec != mtime_nsec) {
+                lt::Engine engine(library);
+                std::vector<QemuIosPortableBoard> boards;
+                for (int index = 0; index < 128; index++) {
+                    QemuIosPortableBoard facts{sizeof(facts), 1, {}, {}, 0, 0, 0, 0, 0, 0};
+                    int rc = engine.board_at(index, &facts);
+                    if (rc == QEMU_IOS_UNSUPPORTED)
+                        break;
+                    lt::require(rc == QEMU_IOS_OK, "engine board discovery failed", LT_ENGINE);
+                    boards.push_back(facts);
+                }
+                lt::board_cache = {library, st.st_dev, st.st_ino, st.st_size, mtime_sec, mtime_nsec, std::move(boards)};
+            }
+            for (const auto &facts : lt::board_cache.boards) {
+                if (std::strcmp(board, facts.board) == 0 || std::strcmp(board, facts.machine) == 0) {
+                    memcpy(out, &facts, sizeof facts);
+                    return;
+                }
+            }
+            throw lt::Failure(LT_UNSUPPORTED, std::string("engine does not expose board: ") + board);
+        }
+        lt::Engine engine(library);
+        auto f = engine.find_board(board);
+        memcpy(out, &f, sizeof f);
+    });
+}
+lt_status lt_runtime_create(const lt_runtime_config *c, lt_runtime **out, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::abi(c);
+        lt::abi(&c->boot);
+        lt::require(out && c->device, "runtime requires leased device");
+        *out = nullptr;
+        lt::require(!c->device->active, "device already active", LT_BUSY);
+        lt::require(!lt::process_started, "engine process already consumed: restart in fresh process", LT_BUSY);
+        auto runtime = std::make_unique<lt_runtime>(c->device);
+        runtime->engine = std::make_unique<lt::Engine>(c->engine_library);
+        auto facts = runtime->engine->find_board(c->device->lock.at("board").string());
+        runtime->guest_capabilities = facts.capabilities;
+        runtime->has_modem = lt::carrier::board_has_modem(c->device->lock.at("board").string());
+        if (runtime->has_modem)
+            runtime->carrier_applied = lt::carrier::load(c->device->carrier);  // what the boot arguments say
+        lt_boot_config boot = c->boot;
+        if (boot.machine)
+            lt::require(std::string(boot.machine) == facts.machine, "machine does not match prepared base");
+        else
+            boot.machine = facts.machine;
+        int argc = 0;
+        const char *const *argv = nullptr;
+        lt_error nested{sizeof(nested), 1, 0, {}};
+        lt_status status = lt_device_boot_argv(c->device, &boot, &argc, &argv, &nested);
+        lt::require(status == LT_OK, nested.message, status);
+        for (int i = 0; i < argc; i++)
+            runtime->argv.push_back(const_cast<char *>(argv[i]));
+        runtime->argv.push_back(nullptr);
+        runtime->audio_enabled = boot.audio_enabled;
+        if (const char *log = getenv("LT_FRAME_LOG"); log && *log)
+            runtime->frame_log = fopen(log, "a");
+#ifdef SYS_memfd_create
+        runtime->frame_fd = int(syscall(SYS_memfd_create, "lighttouch-frame", MFD_CLOEXEC | MFD_ALLOW_SEALING));
+#else
+ runtime->frame_fd=-1;errno=ENOSYS;
+#endif
+        lt::io(runtime->frame_fd >= 0, "private frame memfd");
+        runtime->mapping_bytes = sizeof(lt_shared_frame) + LT_FRAME_CAPACITY;
+        lt::io(ftruncate(runtime->frame_fd, off_t(runtime->mapping_bytes)) == 0, "size frame memfd");
+        runtime->shared = static_cast<lt_shared_frame *>(
+            mmap(nullptr, runtime->mapping_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, runtime->frame_fd, 0));
+        if (runtime->shared == MAP_FAILED) {
+            runtime->shared = nullptr;
+            throw lt::Failure(LT_IO, "map frame memfd");
+        }
+        runtime->shared->size = sizeof(lt_shared_frame);
+        runtime->shared->version = 1;
+        runtime->shared->capacity = LT_FRAME_CAPACITY;
+        lt::io(fcntl(runtime->frame_fd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) == 0,
+               "seal frame size");
+        *out = runtime.release();
+    });
+}
+lt_status lt_runtime_debug_touch_trace_enable(lt_runtime *r, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r, "null runtime");
+#ifndef LIGHTTOUCH_ENABLE_DEBUG_QMP
+        lt::require(false, "touch wire diagnosis is not compiled in", LT_UNSUPPORTED);
+#else
+        std::lock_guard<std::mutex> lock(r->mutex);
+        lt::require(!r->started && !r->done, "touch trace must be enabled before start", LT_BUSY);
+        if (r->debug_touch_trace)
+            return;
+        r->argv.reserve(r->argv.size() + 2);
+        r->argv.pop_back();
+        r->argv.push_back(const_cast<char *>("-trace"));
+        r->argv.push_back(const_cast<char *>("enable=ipod_touch_multitouch_log"));
+        r->argv.push_back(nullptr);
+        r->debug_touch_trace = true;
+#endif
+    });
+}
+lt_status lt_runtime_debug_qmp_enable(lt_runtime *r, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r, "null runtime");
+#ifndef LIGHTTOUCH_ENABLE_DEBUG_QMP
+        throw lt::Failure(LT_UNSUPPORTED, "private QMP instrumentation disabled in this build");
+#else
+        lt::require(!r->started && !lt::process_started, "debug QMP must be enabled before start", LT_BUSY);
+        if (r->debug_qmp_fd >= 0)
+            return;
+        auto work = r->device->state / "work";
+        lt::fs::create_directories(work);
+        struct OwnedFd {
+            int value;
+            ~OwnedFd() { if (value >= 0) close(value); }
+        } fd{open(work.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
+        lt::io(fd.value >= 0, "open private QMP work directory");
+        struct stat st{};
+        lt::io(fstat(fd.value, &st) == 0, "inspect private QMP directory");
+        lt::require(st.st_uid == geteuid(), "QMP directory owner mismatch");
+        lt::io(fchmod(fd.value, 0700) == 0, "protect private QMP directory");
+        std::string name = "qmp-" + std::to_string(getpid()) + ".sock";
+        std::string path = (work / name).string();
+        if (lstat(path.c_str(), &st) == 0) {
+            lt::require(S_ISSOCK(st.st_mode) && st.st_uid == geteuid(), "unexpected QMP path occupant");
+            lt::io(unlink(path.c_str()) == 0, "remove stopped QMP socket");
+        }
+        r->argv.reserve(r->argv.size() + 2);
+        r->debug_qmp_path = path;
+        r->debug_qmp_endpoint = "unix:/proc/self/fd/" + std::to_string(fd.value) + "/" + name + ",server=on,wait=off";
+        r->argv.pop_back();
+        r->argv.push_back(const_cast<char *>("-qmp"));
+        r->argv.push_back(r->debug_qmp_endpoint.data());
+        r->argv.push_back(nullptr);
+        r->debug_qmp_fd = fd.value;
+        fd.value = -1;
+#endif
+    });
+}
+lt_status lt_runtime_debug_qmp_path(lt_runtime *r, char *path, uint32_t capacity, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r && path, "debug QMP path output required");
+        lt::require(r->debug_qmp_fd >= 0, "debug QMP is not enabled", LT_UNSUPPORTED);
+        lt::require(r->debug_qmp_path.size() < capacity, "debug QMP path buffer too small");
+        memcpy(path, r->debug_qmp_path.c_str(), r->debug_qmp_path.size() + 1);
+    });
+}
+lt_status lt_runtime_start(lt_runtime *r, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r, "null runtime");
+        lt::require(!lt::process_started, "one engine start per process; use fresh worker", LT_BUSY);
+        lt::atomic_write(r->device->state / ".dirty", "schema=1\nbase=" + r->device->base_digest + "\n");
+        r->device->dirty = true;
+        lt::io(setenv("IT_TVOUT_READY", "1", 1) == 0, "set shared boot environment");
+        bool expected = false;
+        lt::require(lt::process_started.compare_exchange_strong(expected, true),
+                    "one engine start per process; use fresh worker", LT_BUSY);
+        r->device->active = true;
+        r->started = true;
+        // Start supervisor first. A guest thread creation failure leaves a terminal dirty
+        // state; no destructor can block waiting on a guest without a supervisor.
+        try {
+            if (r->engine->attach)
+                r->engine->attach(&lt_runtime::engine_frame, r);
+            r->publisher_running = true;
+            r->publisher = std::thread([r] { r->publish(); });
+            r->guest = std::thread([r] {
+                lt::prefer_fast_cores();
+                int result = r->engine->main(int(r->argv.size() - 1), r->argv.data());
+                if (r->engine->storage_failed())
+                    r->storage_failed = true;
+                if (r->engine->shutdown_confirmed())
+                    r->confirmed = true;
+                r->exit_code = result;
+                r->done = true;
+                r->notify_publisher();
+            });
+        } catch (const std::exception &x) {
+            r->exit_code = -1;
+            r->storage_failed = true;
+            r->done = true;
+            if (r->publisher.joinable())
+                r->publisher.join();
+            r->publisher_running = false;
+            r->device->active = false;
+            throw lt::Failure(LT_ENGINE, std::string("worker startup failed: ") + x.what());
+        }
+    });
+}
+lt_status lt_runtime_poll(lt_runtime *r, lt_runtime_status *out, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r, "null runtime");
+        lt::abi(out);
+        auto issue = lt::terminal_issue(r->done, r->publisher_running, r->confirmed, r->device->dirty, r->exit_code);
+        bool failed = r->storage_failed || r->worker_failed || issue != lt::TerminalIssue::none;
+        out->state = !r->started           ? LT_STOPPED
+                     : failed              ? LT_FAILED
+                     : r->done             ? (r->publisher_running ? LT_STOPPING : LT_STOPPED)
+                     : r->stopping         ? LT_STOPPING
+                     : !r->engine->ready() ? LT_STARTING
+                     : r->engine->paused() ? LT_PAUSED
+                                           : LT_RUNNING;
+        out->guest_shutdown_confirmed = r->confirmed;
+        out->storage_failed = r->storage_failed;
+        out->dirty = r->device->dirty;
+        out->engine_exit = r->exit_code;
+        out->frames = r->frame_count;
+        if (out->state == LT_RUNNING || out->state == LT_PAUSED) {
+            std::lock_guard<std::mutex> carrier(r->carrier_mutex);
+            // A saved change that waited for the engine. Its failure is the modem's to report, not the session's:
+            // the status poll goes on, and the next save tries again.
+            if (r->carrier_pending) {
+                try {
+                    lt::apply_carrier(r);
+                } catch (const std::exception &) {
+                    r->carrier_pending = false;
+                }
+            }
+        }
+        std::lock_guard<std::mutex> lock(r->mutex);
+        if (!r->fault.empty())
+            throw lt::Failure(LT_ENGINE, r->fault);
+        if (issue == lt::TerminalIssue::engine_exit)
+            throw lt::Failure(LT_ENGINE, "engine exited with code " + std::to_string(r->exit_code) +
+                                             "; state remains dirty; recover in a fresh worker");
+        if (issue == lt::TerminalIssue::unconfirmed_shutdown)
+            throw lt::Failure(LT_ENGINE, "engine returned without confirmed guest shutdown; state remains dirty; "
+                                         "recover in a fresh worker");
+        if (issue == lt::TerminalIssue::dirty_state)
+            throw lt::Failure(LT_ENGINE, "guest shutdown was confirmed but state could not be finalized cleanly; "
+                                         "recover in a fresh worker");
+    });
+}
+lt_status lt_runtime_profile(lt_runtime *r, const char *path, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r && r->started, "guest runtime inactive", LT_AGAIN);
+        lt::require(r->engine->profile_start && r->engine->profile_stop,
+                    "engine profiling unavailable", LT_UNSUPPORTED);
+        bool start = path && *path;
+        lt::require(!start || (!r->done && !r->stopping), "guest runtime stopping", LT_AGAIN);
+        int code = start ? r->engine->profile_start(path) : r->engine->profile_stop();
+        lt::require(code == 0, "Profile capture: " + std::string(strerror(-code)), LT_ENGINE);
+    });
+}
+lt_status lt_runtime_profile_status(lt_runtime *r, int32_t *status, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r && status, "guest runtime inactive", LT_AGAIN);
+        lt::require(r->engine->profile_status, "engine profiling unavailable", LT_UNSUPPORTED);
+        *status = r->engine->profile_status();
+    });
+}
+lt_status lt_runtime_pause(lt_runtime *r, uint32_t paused, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r && r->started && !r->done && !r->stopping, "runtime not active", LT_AGAIN);
+        {
+            std::lock_guard<std::mutex> lock(r->mutex);
+            lt::require(!r->stopping, "runtime is stopping", LT_AGAIN);
+            r->engine->cancel();
+            r->motion_clock.reset();
+            r->pcm.transition(paused != 0);
+            r->vm_pause.request(paused != 0);
+        }
+        r->notify_publisher();
+    });
+}
+lt_status lt_runtime_request_shutdown(lt_runtime *r, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r && r->started && !r->done, "runtime not active", LT_AGAIN);
+        bool notify = false;
+        {
+            std::lock_guard<std::mutex> lock(r->mutex);
+            if (!r->stopping.exchange(true)) {
+                r->pcm.transition(true);
+                r->vm_pause.shutdown_target();
+                r->shutdown_phase = 1;
+                r->shutdown_requested = true;
+                notify = true;
+            }
+        }
+        if (notify)
+            r->notify_publisher();
+    });
+}
+lt_status lt_runtime_diagnose(lt_runtime *r, lt_runtime_diagnostics *out, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r, "null runtime");
+        lt::abi(out);
+        out->engine_ready = r->engine->ready();
+        out->display_sleeping = r->engine->display_sleeping();
+        out->backlight_level = r->engine->backlight_level();
+        out->agent_status = r->agent_state;
+        out->shutdown_phase = r->shutdown_phase;
+        out->shutdown_route = r->shutdown_route;
+        out->shutdown_reply_status = r->shutdown_reply_status;
+        out->shutdown_reply_received = r->shutdown_reply_received;
+    });
+}
+lt_status lt_runtime_io_statistics(lt_runtime *r, lt_runtime_io_stats *out, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r, "null runtime");
+        lt::abi(out);
+        std::lock_guard<std::mutex> lock(r->mutex);
+        *out = {sizeof(*out),
+                1,
+                r->frame_count,
+                r->frame_sequence,
+                r->frame_timestamp,
+                r->frame_published,
+                r->pcm_captured,
+                r->pcm_pulled,
+                r->pcm.dropped,
+                r->input_id,
+                uint32_t(r->pcm.packets.size()),
+                0};
+    });
+}
+lt_status lt_runtime_storage_statistics(lt_runtime *r, lt_runtime_storage_stats *out, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r, "null runtime");
+        lt::abi(out);
+        lt::require(r->engine->storage_stats, "engine has no storage counters", LT_UNSUPPORTED);
+        QemuIosStorageStats s{};
+        r->engine->storage_stats(&s);
+        *out = {sizeof(*out), 1, s.read_ops, s.read_bytes, s.read_ns, s.write_ops, s.write_bytes, s.write_ns,
+                s.erase_ops, s.erase_ns};
+    });
+}
+lt_status lt_runtime_destroy(lt_runtime *r, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r, "null runtime");
+        lt::require(!r->started || r->done, "wait for stop or terminate worker process", LT_BUSY);
+        delete r;
+    });
+}
+lt_status lt_runtime_copy_frame(lt_runtime *r, void *p, uint64_t capacity, uint64_t *seq, lt_frame_info *out,
+                                lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r && p && seq, "invalid frame output");
+        lt::abi(out);
+        lt::require(capacity <= SIZE_MAX, "frame capacity overflow");
+        QemuIosPortableFrame f{sizeof(f), 1, 0, 0, 0, 0, 0, 0, 0};
+        int result = r->engine->frame(p, size_t(capacity), *seq, &f);
+        if (result == QEMU_IOS_NO_FRAME)
+            throw lt::Failure(LT_AGAIN, "no newer frame");
+        if (result == QEMU_IOS_BUFFER_SMALL)
+            throw lt::Failure(LT_INVALID, "frame buffer too small; requires " + std::to_string(f.required_bytes));
+        lt::result(result);
+        *out = {sizeof(*out), 1, f.width, f.height, f.stride, f.format, f.serial, f.timestamp_ns, f.required_bytes};
+        *seq = f.serial;
+    });
+}
+lt_status lt_runtime_frame_metadata(lt_runtime *r, uint64_t since, lt_frame_info *out, lt_error *e) {
+    bool ready = false;
+    const auto status = lt::guard(e, [&] {
+        lt::require(r, "invalid frame metadata runtime");
+        lt::abi(out);
+        const auto result = lt::read_frame_metadata(r->shared, since, *out);
+        lt::require(result != lt::MetadataRead::invalid, "invalid published frame metadata", LT_ENGINE);
+        ready = result == lt::MetadataRead::fresh;
+    });
+    if (status != LT_OK)
+        return status;
+    return ready ? status : lt::error(e, LT_AGAIN, "no newer coherent published frame");
+}
+lt_status lt_runtime_set_frame_listener(lt_runtime *r, lt_frame_listener listener, void *opaque, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r, "invalid frame listener runtime");
+        std::lock_guard<std::mutex> lock(r->listener_mutex);
+        r->listener = listener;
+        r->listener_opaque = opaque;
+    });
+}
+lt_status lt_runtime_frame_fd(lt_runtime *r, int *fd, uint64_t *bytes, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r && fd && bytes, "invalid frame FD output");
+        std::string path = "/proc/self/fd/" + std::to_string(r->frame_fd);
+        int copy = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        lt::io(copy >= 0, "readonly frame FD");
+        {
+            std::lock_guard<std::mutex> pub_lock(r->publish_mutex);
+            if (!r->frame_fd_exported.load(std::memory_order_relaxed)) {
+                if (r->started && !r->done && r->engine && r->serial > 0) {
+                    lt_frame_info backfilled{sizeof(backfilled), 1, 0, 0, 0, 0, 0, 0, 0};
+                    const auto acquired = lt::acquire_frame(
+                        r->scratch, 0, backfilled,
+                        [r](void *pixels, size_t capacity, uint64_t since, lt_frame_info &out) {
+                            return r->copy_engine_frame(pixels, capacity, since, out);
+                        });
+                    if (acquired == lt::FrameAcquire::copied &&
+                        lt::publish_frame(r->shared, backfilled, r->scratch.data(), r->scratch.size())) {
+                        r->serial = backfilled.sequence;
+                        r->frame_sequence = backfilled.sequence;
+                        r->frame_timestamp = backfilled.timestamp_ns;
+                    }
+                }
+                r->frame_fd_exported.store(true, std::memory_order_release);
+            }
+        }
+        *fd = copy;
+        *bytes = r->mapping_bytes;
+    });
+}
+lt_status lt_runtime_write_screenshot(lt_runtime *r, const char *path, lt_frame_info *out, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r && path, "screenshot runtime/path missing");
+        lt::abi(out);
+        QemuIosPortableFrame f{sizeof(f), 1, 0, 0, 0, 0, 0, 0, 0};
+        int result = r->engine->frame(nullptr, 0, 0, &f);
+        if (result == QEMU_IOS_NO_FRAME)
+            throw lt::Failure(LT_AGAIN, "guest has not published a screenshot frame");
+        lt::require(result == QEMU_IOS_BUFFER_SMALL, "frame metadata unavailable", LT_AGAIN);
+        lt::require(f.required_bytes && f.required_bytes <= LT_FRAME_CAPACITY, "screenshot exceeds shared frame bound");
+        std::vector<uint8_t> pixels(size_t(f.required_bytes));
+        for (unsigned attempt = 0; attempt < 3; attempt++) {
+            result = r->engine->frame(pixels.data(), pixels.size(), 0, &f);
+            if (result == QEMU_IOS_BUFFER_SMALL) {
+                lt::require(f.required_bytes <= LT_FRAME_CAPACITY, "screenshot grew beyond bound");
+                pixels.resize(size_t(f.required_bytes));
+                continue;
+            }
+            lt::result(result);
+            *out = {sizeof(*out), 1, f.width, f.height, f.stride, f.format, f.serial, f.timestamp_ns, f.required_bytes};
+            lt_error nested{sizeof(nested), 1, 0, {}};
+            auto status = lt_frame_write_bmp(out, pixels.data(), pixels.size(), path, &nested);
+            lt::require(status == LT_OK, nested.message, status);
+            return;
+        }
+        throw lt::Failure(LT_AGAIN, "screenshot dimensions changed repeatedly; retry capture");
+    });
+}
+lt_status lt_runtime_touch(lt_runtime *r, const lt_touch_batch *b, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r && r->started && !r->done && !r->stopping, "input runtime inactive", LT_AGAIN);
+        lt::abi(b);
+        lt::require(b->count > 0 && b->count <= LT_MAX_CONTACTS, "invalid touch count");
+        QemuIosPortableContact contacts[LT_MAX_CONTACTS]{};
+        for (uint32_t i = 0; i < b->count; i++) {
+            lt::abi(&b->contacts[i]);
+            contacts[i] = {sizeof(contacts[i]), 1, b->contacts[i].id, b->contacts[i].phase, b->contacts[i].x,
+                           b->contacts[i].y};
+        }
+        std::lock_guard<std::mutex> lock(r->mutex);
+        lt::require(!r->stopping, "input runtime inactive", LT_AGAIN);
+        lt::result(r->engine->touch(++r->input_id, b->timestamp_ns, contacts, b->count));
+    });
+}
+lt_status lt_runtime_input_status(lt_runtime *r, lt_input_status *out, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r, "null runtime");
+        lt::abi(out);
+        std::lock_guard<std::mutex> lock(r->mutex);
+        out->request_id = r->input_id;
+        out->engine_result = r->input_id ? r->engine->input_status(r->input_id) : QEMU_IOS_NOT_READY;
+        out->state = !r->input_id                            ? 0
+                     : out->engine_result == QEMU_IOS_QUEUED ? 1
+                     : out->engine_result == QEMU_IOS_OK     ? 2
+                                                             : 3;
+    });
+}
+lt_status lt_runtime_cancel_input(lt_runtime *r, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r, "null runtime");
+        std::lock_guard<std::mutex> lock(r->mutex);
+        // Stop owns its initial cancellation and subsequent wake pulse. A late
+        // surface/watchdog cancellation must not clip that pulse or the fallback.
+        if (!r->stopping)
+            lt::result(r->engine->cancel());
+        r->motion_clock.reset();
+    });
+}
+lt_status lt_runtime_button(lt_runtime *r, uint32_t button, uint32_t down, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r && r->started && !r->done && !r->stopping, "button runtime inactive", LT_AGAIN);
+        lt::require(button <= 3 && down <= 1, "invalid hardware button");
+        std::lock_guard<std::mutex> lock(r->mutex);
+        lt::require(!r->stopping, "button runtime inactive", LT_AGAIN);
+        r->engine->button(int(button), down != 0);
+    });
+}
+lt_status lt_runtime_motion(lt_runtime *r, const lt_motion *m, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r && r->started && !r->done && !r->stopping && !r->engine->paused(), "motion inactive", LT_AGAIN);
+        lt::abi(m);
+        uint64_t now = lt::now_ns();
+        std::lock_guard<std::mutex> lock(r->mutex);
+        lt::require(!r->stopping, "motion inactive", LT_AGAIN);
+        r->motion_clock.validate(m->kinds, m->timestamp_ns, now);
+        QemuIosPortableMotion sample{};
+        static_assert(sizeof(sample) == sizeof(*m));
+        memcpy(&sample, m, sizeof sample);
+        lt::result(r->engine->motion(&sample));
+        r->motion_clock.commit(m->kinds, m->timestamp_ns);
+    });
+}
+lt_status lt_runtime_battery(lt_runtime *r, uint32_t level, uint32_t charging, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r && r->started && !r->done && !r->stopping, "runtime not active", LT_AGAIN);
+        lt::require(r->engine->battery_set, "this engine has no battery drive", LT_UNSUPPORTED);
+        lt::require(level <= 100 && charging <= 2, "battery level 0..100 and charging 0..2", LT_INVALID);
+        lt::require(r->engine->battery_set(int(level), int(charging)),
+                    "this machine has no battery", LT_UNSUPPORTED);
+    });
+}
+lt_status lt_runtime_vibrator(lt_runtime *r, lt_vibrator_info *out, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r, "null runtime");
+        lt::abi(out);
+        lt::require(r->engine->vibrator, "engine has no vibration motor", LT_UNSUPPORTED);
+        uint64_t pulses = 0;
+        const bool on = r->engine->vibrator(&pulses);
+        *out = {sizeof(*out), 1, on ? 1u : 0u, 0, pulses};
+    });
+}
+lt_status lt_runtime_hold_storage_sync(lt_runtime *r, int hold, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r, "null runtime");
+        if (r->engine->storage_sync_hold) {  // engines before it sync every 2 s regardless
+            r->engine->storage_sync_hold(hold != 0);
+        }
+    });
+}
+lt_status lt_runtime_reload_carrier(lt_runtime *r, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r && r->started && !r->done && !r->stopping, "runtime not active", LT_AGAIN);
+        lt::require(r->has_modem, "this device has no cellular modem", LT_UNSUPPORTED);
+        std::lock_guard<std::mutex> lock(r->carrier_mutex);
+        lt::apply_carrier(r);
+    });
+}
+lt_status lt_runtime_modem(lt_runtime *r, const char *action, const char *value, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r && r->started && !r->done && !r->stopping, "runtime not active", LT_AGAIN);
+        lt::require(r->has_modem && r->engine->modem_set, "this device has no cellular modem", LT_UNSUPPORTED);
+        lt::require(action && value, "modem action missing");
+        const std::string name = action, v = value;
+        if (name == "incoming-call")
+            lt::require(lt::carrier::number_ok(v), "A caller is 1 to 20 digits, optionally after a +");
+        else if (name == "incoming-sms") {
+            const auto bar = v.find('|');
+            lt::require(bar != std::string::npos && lt::carrier::number_ok(v.substr(0, bar)),
+                        "A sender is 1 to 20 digits, optionally after a +");
+            lt::require(lt::carrier::sms_text_ok(v.substr(bar + 1)),
+                        "A text is 1 to 160 characters (70 with characters outside the SMS alphabet)");
+        } else if (name == "gps-fix")
+            lt::require(lt::gps_fix_ok(v), "not a GPS fix: lat,lon[,alt[,speed[,course[,accuracy]]]]");
+        else
+            lt::require(name == "remote-answer" || name == "remote-hangup", "unknown modem action " + name);
+        std::lock_guard<std::mutex> lock(r->carrier_mutex);
+        lt::require(r->engine->ready(), "the device is still starting", LT_AGAIN);
+        lt::require(r->engine->modem_set(name.c_str(), name == "remote-answer" || name == "remote-hangup" ? "1" : v.c_str()),
+                    "the modem is not available", LT_AGAIN);
+        r->modem_writes++;
+        r->modem_before_write = r->modem_last_raw;
+        r->modem_write_ns = lt::now_ns();
+    });
+}
+lt_status lt_runtime_modem_status(lt_runtime *r, char *out, uint32_t capacity, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r && out && capacity, "null modem status output");
+        *out = 0;
+        lt::require(r->started && !r->done, "runtime not active", LT_AGAIN);
+        lt::require(r->has_modem && r->engine->modem_status, "this device has no cellular modem", LT_UNSUPPORTED);
+        lt::require(r->engine->ready(), "the device is still starting", LT_AGAIN);
+        std::lock_guard<std::mutex> lock(r->carrier_mutex);
+        char *raw = r->engine->modem_status();
+        // This call returns the snapshot the previous one asked for and asks for the next: the writes it reflects
+        // are those made before the previous call.
+        r->modem_reflected = r->modem_asked;
+        r->modem_asked = r->modem_writes;
+        lt::require(raw, "no modem state yet", LT_AGAIN);
+        std::string json(raw);
+        r->engine->modem_free(raw);
+        r->modem_last_raw = json;
+        const bool unchanged = json == r->modem_before_write && lt::now_ns() - r->modem_write_ns < 2000000000ull;
+        lt::Json status = lt::parse(json);
+        lt::require(status.kind == lt::Json::Object, "invalid modem status");
+        if (r->modem_reflected < r->modem_writes || unchanged) {
+            // Its error, if any, is an older write's.
+            status.object.erase("error");
+            lt::Json pending;
+            pending.kind = lt::Json::Boolean;
+            pending.text = "true";
+            status.object["pending"] = pending;
+        }
+        json = lt::dump(status);
+        lt::require(json.size() < capacity, "modem status exceeds buffer");
+        memcpy(out, json.c_str(), json.size() + 1);
+    });
+}
+
+lt_status lt_map_motion(uint32_t rotation, uint64_t timestamp, uint64_t source_now, const lt_motion *raw,
+                        lt_motion *out, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::abi(raw);
+        lt::abi(out);
+        lt::require(rotation == 0 || rotation == 90 || rotation == 180 || rotation == 270, "invalid motion rotation");
+        lt::require(timestamp <= source_now && source_now - timestamp <= 250000000, "stale adapter motion", LT_AGAIN);
+        lt_motion mapped = *raw;
+        uint64_t now = lt::now_ns();
+        lt::require(now >= source_now - timestamp, "invalid clock conversion");
+        mapped.timestamp_ns = now - (source_now - timestamp);
+        auto convert = [&](const double *in, double *dest) {
+            double x = in[0], y = in[1], z = in[2];
+            lt::require(std::isfinite(x) && std::isfinite(y) && std::isfinite(z), "nonfinite motion");
+            switch (rotation) {
+            case 0:
+                dest[0] = x;
+                dest[1] = y;
+                break;
+            case 90:
+                dest[0] = -y;
+                dest[1] = x;
+                break;
+            case 180:
+                dest[0] = -x;
+                dest[1] = -y;
+                break;
+            case 270:
+                dest[0] = y;
+                dest[1] = -x;
+                break;
+            }
+            dest[2] = z;
+        };
+        convert(raw->acceleration, mapped.acceleration);
+        convert(raw->angular_velocity, mapped.angular_velocity);
+        *out = mapped;
+    });
+}
+lt_status lt_map_contact(double px, double py, double left, double top, double width, double height, uint32_t rotation,
+                         double *x, double *y) {
+    if (!x || !y || !std::isfinite(px) || !std::isfinite(py) || !std::isfinite(left) || !std::isfinite(top) ||
+        !std::isfinite(width) || !std::isfinite(height) || width <= 0 || height <= 0)
+        return LT_INVALID;
+    double nx = (px - left) / width, ny = (py - top) / height;
+    if (nx < 0 || nx > 1 || ny < 0 || ny > 1)
+        return LT_AGAIN;
+    switch (rotation) {
+    case 0:
+        *x = nx;
+        *y = ny;
+        break;
+    case 90:
+        *x = ny;
+        *y = 1 - nx;
+        break;
+    case 180:
+        *x = 1 - nx;
+        *y = 1 - ny;
+        break;
+    case 270:
+        *x = 1 - ny;
+        *y = nx;
+        break;
+    default:
+        return LT_INVALID;
+    }
+    return LT_OK;
+}
+lt_status lt_runtime_pcm(lt_runtime *r, int16_t *out, uint32_t capacity, lt_pcm_info *info, lt_error *e) {
+    bool ready = false;
+    const auto status = lt::guard(e, [&] {
+        lt::require(r && out, "invalid PCM output");
+        lt::abi(info);
+        lt::require(r->audio_enabled, "audio disabled", LT_UNSUPPORTED);
+        lt::require(capacity >= 4096, "PCM capacity needs 4096 stereo frames");
+        std::lock_guard<std::mutex> lock(r->mutex);
+        ready = lt::pull_pcm(r->pcm, out, *info, r->pcm_pulled);
+    });
+    if (status != LT_OK)
+        return status; // Validation/errors keep their original precedence.
+    return ready ? status : lt::error(e, LT_AGAIN, "no PCM ready");
+}
+lt_status lt_runtime_mic_write(lt_runtime *r, const int16_t *frames, uint32_t count, lt_error *e) {
+    int accepted = 0;
+    const auto status = lt::guard(e, [&] {
+        lt::require(r && frames, "invalid microphone buffer");
+        lt::require(count > 0 && count <= LT_MIC_RATE, "microphone block must be 1-44100 frames");
+        lt::require(r->engine->mic_write != nullptr, "engine has no microphone input", LT_UNSUPPORTED);
+        std::lock_guard<std::mutex> lock(r->mutex);
+        // A guest that is not running reads nothing, so say so rather than fill a ring it will drain later.
+        lt::require(r->started && !r->done, "guest runtime inactive", LT_AGAIN);
+        accepted = r->engine->mic_write(frames, int(count * 4));
+        lt::require(accepted >= 0, "engine rejected the microphone block");
+    });
+    if (status != LT_OK)
+        return status; // Validation/errors keep their original precedence.
+    return accepted == int(count) ? status : lt::error(e, LT_AGAIN, "microphone ring full");
+}
+lt_status lt_runtime_mic_info(lt_runtime *r, lt_mic_info *info, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r && r->engine->mic_state != nullptr, "engine has no microphone input", LT_UNSUPPORTED);
+        lt::abi(info);
+        uint32_t rate = 0, queued = 0;
+        uint64_t pushed = 0, dropped = 0;
+        const int capturing = r->engine->mic_state(&rate, &queued, &pushed, &dropped);
+        info->sample_rate = rate;
+        info->queued_frames = queued;
+        info->capturing = capturing > 0 ? 1 : 0;
+        info->pushed_frames = pushed;
+        info->dropped_frames = dropped;
+    });
+}
+lt_status lt_runtime_mic_flush(lt_runtime *r, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r && r->engine->mic_flush != nullptr, "engine has no microphone input", LT_UNSUPPORTED);
+        r->engine->mic_flush();
+    });
+}
+lt_status lt_runtime_camera_write(lt_runtime *r, int sensor, const void *nv12, uint32_t width,
+                                  uint32_t height, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r && nv12, "invalid camera frame");
+        lt::require(sensor == LT_CAMERA_BACK || sensor == LT_CAMERA_FRONT, "no such camera sensor");
+        lt::require(width && height && !(width & 1) && !(height & 1), "camera frame must be an even size");
+        lt::require(r->engine->camera_write != nullptr, "engine has no camera input", LT_UNSUPPORTED);
+        // A guest that is not running has nowhere to put it: say so rather than fill a mailbox it will
+        // draw minutes later, when the picture is stale.
+        lt::require(r->started && !r->done, "guest runtime inactive", LT_AGAIN);
+        const int accepted = r->engine->camera_write(sensor, nv12, width, height);
+        // -1 is a frame that is not a frame; 0 is an engine with no A4 ISP behind it. A full mailbox is
+        // not a failure: the newest frame replaces the old one, by design.
+        lt::require(accepted >= 0, "engine refused the camera frame", LT_INVALID);
+        lt::require(accepted != 0, "engine camera input unavailable", LT_UNSUPPORTED);
+    });
+}
+lt_status lt_runtime_camera_info(lt_runtime *r, int sensor, lt_camera_info *info, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r && r->engine->camera_state != nullptr, "engine has no camera input", LT_UNSUPPORTED);
+        lt::require(sensor == LT_CAMERA_BACK || sensor == LT_CAMERA_FRONT, "no such camera sensor");
+        lt::abi(info);
+        uint64_t pushed = 0, taken = 0, replaced = 0;
+        uint32_t width = 0, height = 0;
+        r->engine->camera_state(sensor, &pushed, &taken, &replaced, &width, &height);
+        info->pushed = pushed;
+        info->taken = taken;
+        info->replaced = replaced;
+        info->sensor = uint32_t(r->engine->camera_sensor());
+        info->width = width;
+        info->height = height;
+        info->size = sizeof(*info);
+        info->version = 1;
+    });
+}
+lt_status lt_runtime_camera_flush(lt_runtime *r, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r && r->engine->camera_flush != nullptr, "engine has no camera input", LT_UNSUPPORTED);
+        r->engine->camera_flush();
+    });
+}
+lt_status lt_runtime_guest_status(lt_runtime *r, uint32_t *out, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r && out, "guest status output missing");
+        *out = uint32_t(r->engine->agent_status());
+    });
+}
+lt_status lt_runtime_guest_request(lt_runtime *r, const lt_guest_request *c, uint64_t *out, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r && out && r->started && !r->done && !r->stopping, "guest runtime inactive", LT_AGAIN);
+        lt::abi(c);
+        lt::require(r->engine->agent_status() == 1, "guest agent is absent or stale", LT_AGAIN);
+        std::string argument = c->argument ? c->argument : "", op, body;
+        lt::require(argument.size() < 4096, "guest argument exceeds limit");
+        switch (c->operation) {
+        case LT_GUEST_PING:
+            op = "ping";
+            lt::require(argument.empty(), "ping takes no argument");
+            break;
+        case LT_GUEST_FRONTMOST:
+            op = "frontmost";
+            lt::require(argument.empty(), "frontmost takes no argument");
+            break;
+        case LT_GUEST_SYNC:
+            op = "sync";
+            lt::require(argument.empty(), "sync takes no argument");
+            break;
+        case LT_GUEST_TYPE_TEXT:
+            op = "type";
+            body = argument;
+            argument.clear();
+            break;
+        case LT_GUEST_LAUNCH_BUILTIN:
+            lt::require(argument.rfind("com.apple.", 0) == 0, "only builtin app IDs allowed");
+            op = "launch";
+            break;
+        case LT_GUEST_LAUNCH_APP:
+            op = "launch";
+            break;
+        case LT_GUEST_LOCK_STATUS:
+            op = "lockstatus";
+            lt::require(argument.empty(), "lockstatus takes no argument");
+            break;
+        case LT_GUEST_LAUNCH_GYRO_PROBE:
+            lt::require(r->guest_capabilities & QEMU_IOS_CAP_GYRO,
+                        "guest gyro unavailable; authorized gyro workload remains blocked", LT_UNSUPPORTED);
+            op = "launch";
+            break;
+        default:
+            throw lt::Failure(LT_UNSUPPORTED, "unsupported typed guest operation");
+        }
+        if (op == "launch")
+            lt::require(
+                !argument.empty() && argument.size() < 256 &&
+                    argument.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") ==
+                        std::string::npos,
+                "invalid installed bundle ID");
+        std::lock_guard<std::mutex> lock(r->mutex);
+        lt::require(!r->stopping, "guest runtime is stopping", LT_AGAIN);
+        lt::require(r->guest_result.state != 1, "guest operation already pending", LT_BUSY);
+        uint64_t id = ++r->guest_sequence;
+        std::string wire_id = "lighttouch-" + std::to_string(id);
+        std::string request =
+            wire_id + " " + op + (argument.empty() ? "" : " " + argument) + "\n" + lt::base64_encode(body);
+        lt::require(r->engine->agent_request(request.c_str()), "guest request not admitted", LT_AGAIN);
+        r->guest_wire_id = wire_id;
+        r->guest_result = {sizeof(lt_guest_result), 1, id, 1, 0, 0, 0, {}};
+        r->guest_deadline = lt::now_ns() + uint64_t(c->timeout_ms ? std::min(c->timeout_ms, 65000u) : 65000u) * 1000000;
+        *out = id;
+    });
+}
+lt_status lt_runtime_guest_poll(lt_runtime *r, uint64_t id, lt_guest_result *out, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r, "null runtime");
+        lt::abi(out);
+        std::lock_guard<std::mutex> lock(r->mutex);
+        lt::require(id && r->guest_result.request_id == id, "guest request no longer current", LT_INVALID);
+        if (r->guest_result.state == 1) {
+            for (unsigned i = 0; i < 8; i++) {
+                char *raw = r->engine->agent_result();
+                if (!raw)
+                    break;
+                std::unique_ptr<char, decltype(r->engine->agent_free)> owned(raw, r->engine->agent_free);
+                size_t length = strnlen(raw, 8192);
+                lt::require(length < 8192, "guest reply exceeds bound");
+                std::string reply(raw, length);
+                size_t space = reply.find(' '), newline = reply.find('\n');
+                lt::require(space != std::string::npos && newline != std::string::npos && space < newline,
+                            "invalid guest reply header");
+                if (reply.substr(0, space) != r->guest_wire_id)
+                    continue;
+                std::string number = reply.substr(space + 1, newline - space - 1);
+                size_t parsed = 0;
+                long status = std::stol(number, &parsed);
+                lt::require(parsed == number.size() && status >= INT32_MIN && status <= INT32_MAX,
+                            "invalid guest reply status");
+                auto body = lt::base64_decode(reply.substr(newline + 1));
+                lt::require(body.size() < sizeof(r->guest_result.output), "guest output exceeds ABI limit");
+                r->guest_result.state = status == 0 ? 2 : 3;
+                r->guest_result.guest_status = int32_t(status);
+                r->guest_result.bytes = uint32_t(body.size());
+                memcpy(r->guest_result.output, body.c_str(), body.size() + 1);
+                break;
+            }
+            if (r->guest_result.state == 1 && lt::now_ns() >= r->guest_deadline) {
+                r->engine->agent_cancel(r->guest_wire_id.c_str());
+                r->guest_result.state = 5;
+            }
+        }
+        *out = r->guest_result;
+    });
+}
+lt_status lt_runtime_guest_cancel(lt_runtime *r, uint64_t id, lt_error *e) {
+    return lt::guard(e, [&] {
+        lt::require(r, "null runtime");
+        std::lock_guard<std::mutex> lock(r->mutex);
+        lt::require(id && r->guest_result.request_id == id, "guest request no longer current");
+        if (r->guest_result.state == 1) {
+            r->engine->agent_cancel(r->guest_wire_id.c_str());
+            r->guest_result.state = 4;
+        }
+    });
+}
+}
