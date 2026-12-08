@@ -1,1 +1,106 @@
-PLACEHOLDER
+diff --git a/hw/arm/ipod_touch_5g.c b/hw/arm/ipod_touch_5g.c
+index 35e6b1e..faacefd 100644
+--- a/hw/arm/ipod_touch_5g.c
++++ b/hw/arm/ipod_touch_5g.c
+@@ -152,6 +152,16 @@ struct N78MachineState {
+     bool baseband;
+     DeviceState *cdma;
+     char *imei;
++    /*
++     * The n94's board has no SPI NOR (its DT has a spi0 node with nothing on it): nvram and the
++     * effaceable storage live in the NAND, so the store is the only persistent flash. nand= is the
++     * IOP's page store (hw/arm/s5l8940_iop.c); the other kboot boards' properties are accepted
++     * because the shared preparation argv carries them (crates/lighttouch-firmware boot::ipad).
++     */
++    char *nand_path;
++    char *die_id;                       /* no ChipID model on the A5 yet: kept for the argv's sake */
++    char *nor_rw_path;                  /* accepted for the shared kboot argv; ignored (no NOR) */
++    bool wifi;                          /* no Wi-Fi model on the A5 yet (BCM4330 over HSIC) */
+     uint64_t rtc_epoch;
+     /* A6: the core's virtual timer, an IRQ-class interrupt with its own vector (n41_vtimer) */
+     qemu_irq cpu_irq;
+@@ -727,9 +737,22 @@ static void n78_init(MachineState *machine)
+     sysbus_mmio_map(sbd, 0, S5L8940_USB_OHCI0_BASE);
+     sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(s->aic, S5L8940_IRQ_USB_OHCI0));
+ 
++    /*
++     * The 4S has no SPI NOR (its DeviceTree's spi0 has no child): nvram and the effaceable storage
++     * live in the NAND's nvrm and plog pools. nor-rw= is accepted for the shared kboot argv but
++     * there is no flash to overlay, so it is ignored rather than aborting the boot.
++     */
++    if (s->nor_rw_path && s->nor_rw_path[0]) {
++        /* Keep the property writable without touching any (nonexistent) NOR. */
++    }
++
+     /* IOP: the AP's side of it, for AppleIOPFMI's NAND (hw/arm/s5l8940_iop.c). */
+     dev = qdev_new(TYPE_S5L8940_IOP);
+     object_property_set_link(OBJECT(dev), "aic", OBJECT(s->aic), &error_fatal);
++    if (s->nand_path) {
++        /* The n94's store: without it the IOP serves blank chips and the kernel waits for root. */
++        qdev_prop_set_string(dev, "nand", s->nand_path);
++    }
+     sbd = SYS_BUS_DEVICE(dev);
+     sysbus_realize_and_unref(sbd, &error_fatal);
+     sysbus_mmio_map(sbd, 0, S5L8940_IOP_BASE);
+@@ -780,6 +803,35 @@ static void n78_set_imei(Object *obj, const char *value, Error **errp)
+     N78_MACHINE(obj)->imei = g_strdup(value);
+ }
+ 
++static char *n78_get_nand(Object *obj, Error **errp)
++{ return g_strdup(N78_MACHINE(obj)->nand_path); }
++static void n78_set_nand(Object *obj, const char *value, Error **errp)
++{
++    g_free(N78_MACHINE(obj)->nand_path);
++    N78_MACHINE(obj)->nand_path = g_strdup(value);
++}
++
++static char *n78_get_die_id(Object *obj, Error **errp)
++{ return g_strdup(N78_MACHINE(obj)->die_id); }
++static void n78_set_die_id(Object *obj, const char *value, Error **errp)
++{
++    g_free(N78_MACHINE(obj)->die_id);
++    N78_MACHINE(obj)->die_id = g_strdup(value);
++}
++
++static char *n78_get_nor_rw(Object *obj, Error **errp)
++{ return g_strdup(N78_MACHINE(obj)->nor_rw_path); }
++static void n78_set_nor_rw(Object *obj, const char *value, Error **errp)
++{
++    g_free(N78_MACHINE(obj)->nor_rw_path);
++    N78_MACHINE(obj)->nor_rw_path = g_strdup(value);
++}
++
++static bool n78_get_wifi(Object *obj, Error **errp)
++{ return N78_MACHINE(obj)->wifi; }
++static void n78_set_wifi(Object *obj, bool value, Error **errp)
++{ N78_MACHINE(obj)->wifi = value; }
++
+ static void n78_class_init(ObjectClass *klass, const void *data)
+ {
+     MachineClass *mc = MACHINE_CLASS(klass);
+@@ -810,6 +862,24 @@ static void n94_class_init(ObjectClass *klass, const void *data)
+     mc->max_cpus = 1;
+     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a9");
+     mc->default_ram_size = board_n94.dram_size;
++    /*
++     * The preparation's kboot argv (crates/lighttouch-firmware boot::ipad) is the A4 boards': alongside
++     * kboot= it carries nand=, die-id= and, unless Wi-Fi is off, nothing else. The 4S's nand= goes to the
++     * IOP; there is no ChipID or Wi-Fi model on the A5 yet, so die-id= and wifi= are recorded only.
++     */
++    object_class_property_add_str(klass, "nand", n78_get_nand, n78_set_nand);
++    object_class_property_set_description(klass, "nand",
++        "NAND page-store directory for the s5l8940 IOP (geometry.json + bus<b>-ce<c>.pages); blank chips if unset");
++    object_class_property_add_str(klass, "die-id", n78_get_die_id, n78_set_die_id);
++    object_class_property_set_description(klass, "die-id",
++        "the unit's ChipID die-id words 2-3, \"0xWORD2:0xWORD3\" (identity.json); accepted for the shared "
++        "kboot argv, which no A5 block reads yet");
++    object_class_property_add_bool(klass, "wifi", n78_get_wifi, n78_set_wifi);
++    object_class_property_set_description(klass, "wifi",
++        "accepted for the shared kboot argv; the A5's BCM4330 (HSIC) has no model yet, so it changes nothing");
++    object_class_property_add_str(klass, "nor-rw", n78_get_nor_rw, n78_set_nor_rw);
++    object_class_property_set_description(klass, "nor-rw",
++        "accepted for the shared kboot argv; the iPhone 4s has no SPI NOR, so the path is ignored");
+ }
+ 
+ static void n78_instance_init(Object *obj)
+
